@@ -895,6 +895,33 @@ CI runner, so the point is the audit, not the throughput.
 
 ---
 
+## Algorithms used
+
+Every row names the real class and method that runs it (grep the name to jump there). Java is under `api/src/main/java/dev/mahindra/swiftcart`, Lua under `api/src/main/resources/scripts`.
+
+| Algorithm / technique | Where (class.method) | Why this one | Alternatives, best to worst for this case | Complexity |
+|---|---|---|---|---|
+| Atomic stock reservation in one Redis Lua script (check stock + per-customer and per-phone limits + `HINCRBY -qty` + `ZADD` expiry) | `InventoryService.reserve` running `reserve.lua`, called from `CheckoutService.checkout` | Redis runs a script alone, so thousands of buyers can never oversell; no DB row lock on the hot SKU | Lua in Redis > `SELECT ... FOR UPDATE` on the stock row (one hot row, slow under a drop) > optimistic `@Version` retry (retry storm) > check-then-decrement (oversell) | O(log n) for the ZADD, O(1) otherwise |
+| FIFO virtual waiting room: ticket = `INCR` sequence, one ticket per customer, admit by ticket number | `WaitingRoomService.join` (`join.lua`), `WaitingRoomService.admitNext` (`admit.lua`), `AdmissionTicker.tick` | Fair first-come order; rejoining keeps your place | Counter tickets > sorted set by arrival time (same idea, more memory) > no queue (thundering herd on checkout) | O(1) per join/admit |
+| Signed entry token (HMAC-SHA256 JWT with short TTL) to pass the queue | `EntryTokenService.issue`, `EntryTokenService.verify` | Checkout checks the token without a Redis call; expiry and drop id stop reuse elsewhere (401 vs 403) | Signed token > Redis lookup per request (extra hop) > trust the client (bypass the queue) | O(token size) |
+| Reservation expiry: sorted set scored by expiry time, reaper reads due ids; release re-checks atomically | `InventoryService.due` (`ZRANGEBYSCORE`), `ReservationReaper.reap` / `releaseExpiredHolds`, `InventoryService.release` (`release.lua`) | Unpaid holds return stock on time; the re-check in Lua means a payment landing at the same moment is not undone | ZSET + reaper > Redis key expiry events (not reliable delivery) > DB scan of all orders (slow) | O(log n + k) per sweep |
+| Deterministic reservation id `UUID.nameUUIDFromBytes(customer:key)` (UUID v3) | `CheckoutService.reservationId` | A retried checkout maps to the same reservation, so Lua sees a DUPLICATE instead of taking stock twice | Name-based UUID > random UUID per attempt (double hold on retry) | O(1) |
+| Idempotency-Key table: claim with `INSERT ... ON CONFLICT DO NOTHING`, request hash check, take over abandoned keys after 60 s | `IdempotencyService.begin`, `IdempotencyService.tryClaimKey`, `IdempotencyService.answerForExistingKey`, `IdempotencyService.takeOverAbandonedKey`, `IdempotencyService.complete` | Exactly one request owns a key; retries get the stored response; a crashed owner does not block the key forever | DB claim + stored response > Redis `SET NX` (lost on Redis loss) > no key (double orders) | O(log n) |
+| Insert-or-get order by unique `reservation_id` | `OrderRepository.insertOrGet` (`on conflict (reservation_id) do nothing`) | One order per reservation even if two requests race | Unique key > check-then-insert (race) | O(log n) |
+| Pessimistic row lock on the order during payment apply | `OrderRepository.lock` used in `PaymentService.apply` | Webhook, browser callback and reconciler can arrive together; they run one at a time | Row lock > optimistic retry > none (double capture or refund) | O(1) |
+| Webhook dedup on `(gateway, event_id)` with ON CONFLICT | `WebhookService.handle` | Gateways retry; only the first delivery does work | Unique event id > processing every delivery | O(log n) |
+| HMAC-SHA256 webhook signature with constant-time compare | `Hmac.sha256Hex`, `Hmac.equal` (`MessageDigest.isEqual`), used by `StripeGateway` / `RazorpayGateway` | Proves the gateway sent it, no timing leak | HMAC > IP allow-list > shared header token | O(payload size) |
+| Transactional outbox with exponential backoff (2^attempts s, capped at 300 s) | `OutboxRepository.add`, `OutboxRepository.due`, `OutboxRepository.failed`, `OutboxRelay.relay` | Order change and event commit together; a sick queue is retried slower, not hammered | Outbox + exp backoff > fixed retry (hammers) > dual write (lost events) | O(batch) |
+| SQS FIFO, `MessageGroupId` = order id, dedup id = event id | `OutboxRelay.relay` | One order's events stay in order; duplicates dropped by SQS | FIFO per order > standard queue (no order) > one group (no parallelism) | O(1) |
+| Idempotent consumer: `processed_messages` insert ON CONFLICT in the same transaction as the effects; one email per kind per order | `FulfilmentHandler.handle`, `FulfilmentHandler.once` | At-least-once delivery, effectively-once effects | Dedup table in the same TX > dedup after effects (double email on crash) | O(log n) |
+| Leader-only jobs by Postgres advisory lock (`pg_try_advisory_xact_lock(hashtext(name))`) | `Locks.tryTransactionLock`, `Locks.asLeader` used by `ReservationReaper`, `OutboxRelay`, `PaymentReconciler`, `AdmissionTicker`, `Housekeeping`, `InventoryRebuilder` | Only one pod runs each sweep; lock frees itself at commit, even if the pod dies | Advisory lock > ShedLock table (extra table) > Redis lock (needs fencing) > every pod runs it (double work) | O(1) |
+| Reconciliation sweep for stuck payments | `PaymentReconciler.reconcile` | Webhooks can be lost; the sweep asks the gateway and fixes the order | Sweep + webhooks > webhooks only (stuck orders) | O(k) per sweep |
+| Login throttle: Redis counter with lockout TTL; fails open if Redis is down | `LoginThrottle.failed`, `LoginThrottle.lockedForSeconds`, `LoginThrottle.succeeded` | Slows password guessing across all pods | Redis counter > in-memory per pod (limit x pods) > nothing | O(1) |
+| BCrypt passwords, with a dummy hash check for unknown emails | `AuthController` (`BCryptPasswordEncoder`, `DUMMY_HASH`) | Same work for unknown and known emails, so timing does not reveal which accounts exist | BCrypt + dummy check > BCrypt only (user enumeration by timing) > SHA-256 (too fast) | ~2^cost per check |
+| HS256 access tokens with random `jti` (`UUID.randomUUID`) | `TokenService.issue` | One service signs and verifies | HS256 > RS256 (many verifiers) > server sessions | O(token size) |
+
+Concepts explained in depth: ARGOD2213/system-design (private), docs/05-resilience.md, docs/12-concurrency-and-locking.md, docs/13-idempotency.md, docs/14-distributed-transactions.md, docs/15-messaging-and-queues.md, docs/17-unique-ids.md
+
 ## 9. Deploy to AWS
 
 Infrastructure is Terraform in [`infra/terraform`](infra/terraform); workloads are Kustomize in [`k8s`](k8s),
