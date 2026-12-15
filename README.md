@@ -28,10 +28,10 @@ Each row is code in this repo plus tests that run on every push.
 | **Fulfilment happens once, per order, in order** | Transactional outbox → SQS FIFO (group = order, dedup = event id) → worker: a gapless invoice number per financial year (April–March), an email, a warehouse shipment, and refunds with idempotency keys | `FulfilmentIT` (5), `demo.sh` |
 | **Ready before the crowd arrives** | `/internal/scaling` tells KEDA how many checkout pods the next drop needs from 15 minutes before it opens. Workers scale from 0 to 10 on queue depth | `AdminAndScalingIT.checkoutPodsArePreScaledBeforeADropAndOnlyThen` |
 | **The crowd hits the CDN, not the API** | Listing and product pages are ISR (30 s) and cached by CloudFront, and live stock is cached for 1 s. Everything personal goes through an httpOnly-cookie proxy that only reaches shopper endpoints | `storefront-smoke.sh` |
-| **Accounts** | bcrypt; unknown emails take the same time as wrong passwords; an email is locked out after repeated failures; the token never reaches page scripts | `AuthIT` (7), `storefront-smoke.sh` |
+| **Accounts** | bcrypt; unknown emails take the same time as wrong passwords; an email is locked out after repeated failures; the token never reaches page scripts. Access and entry tokens use separate keys and a `typ` claim, so neither passes for the other | `AuthIT` (7), `TokenSecurityTest` (10), `storefront-smoke.sh` |
 | **Bots stop at the edge** | AWS WAF on CloudFront: Bot Control, a per-IP limit on joining the line, and a flood guard (webhooks exempt). The ALB only accepts CloudFront | `terraform validate` in CI (not applied; see the status note) |
 
-CI runs **121 tests** against real Postgres, Redis and LocalStack (SQS) containers, with WireMock standing in for
+CI runs **131 tests** against real Postgres, Redis and LocalStack (SQS) containers, with WireMock standing in for
 Razorpay, Stripe and the warehouse. It then boots the whole stack with Docker Compose and runs:
 [`scripts/demo.sh`](scripts/demo.sh) (every edge case above, step by step),
 [`scripts/storefront-smoke.sh`](scripts/storefront-smoke.sh) (the storefront end to end) and the k6 load test below.
@@ -194,7 +194,7 @@ Then, once per cluster:
 6. On each release, sync the storefront's `.next/static` to `_next/static/` and `public/images` to `images/` in the
    assets bucket (`terraform output assets_bucket`), then set the new image tags in the overlay.
 
-> **Status:** the application, its 121 tests, the full local stack, the edge-case walkthrough, the storefront
+> **Status:** the application, its 131 tests, the full local stack, the edge-case walkthrough, the storefront
 > checks and the load-test audit all run in CI on every push. The AWS infrastructure is written and validated
 > (`terraform validate`, kubeconform) but has not been applied to a live AWS account, so there is no public
 > deployment. Payments were tested against the gateways' documented APIs, mocked with WireMock, and the simulator,
