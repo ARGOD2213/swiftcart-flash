@@ -11,8 +11,24 @@ public record Drop(UUID id, String slug, String name, String description, String
         Instant opensAt, Instant closesAt, int perCustomerLimit, int admitPerSecond, int reservationTtlSeconds,
         int expectedPeakRps, String status, List<Sku> skus) {
 
+    /** The SKU with this code (what the shopper sends, e.g. "MR-UK8"). */
     public Optional<Sku> sku(String code) {
-        return skus.stream().filter(s -> s.code().equals(code)).findFirst();
+        for (Sku sku : skus) {
+            if (sku.code().equals(code)) {
+                return Optional.of(sku);
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** The SKU with this database id (what an order row stores). */
+    public Optional<Sku> skuById(UUID skuId) {
+        for (Sku sku : skus) {
+            if (sku.id().equals(skuId)) {
+                return Optional.of(sku);
+            }
+        }
+        return Optional.empty();
     }
 
     public Duration reservationTtl() {

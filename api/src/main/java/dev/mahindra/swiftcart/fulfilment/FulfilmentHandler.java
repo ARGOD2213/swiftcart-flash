@@ -3,6 +3,7 @@ package dev.mahindra.swiftcart.fulfilment;
 import java.time.Clock;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,6 +69,8 @@ public class FulfilmentHandler {
         UUID eventId = UUID.fromString(envelope.path("eventId").asText());
         String type = envelope.path("type").asText();
         JsonNode payload = envelope.path("payload");
+        // The processed_messages insert and the step's effects commit together: if the step throws, the row rolls
+        // back, the SQS message is not deleted, and the redelivery runs the step again.
         Boolean done = tx.execute(status -> {
             int fresh = jdbc.sql("insert into processed_messages (event_id) values (?) on conflict do nothing").param(eventId).update();
             if (fresh == 0) {
@@ -90,7 +93,7 @@ public class FulfilmentHandler {
             return;
         }
         Drop drop = drops.findById(order.dropId()).orElseThrow();
-        Drop.Sku sku = drop.skus().stream().filter(s -> s.id().equals(order.skuId())).findFirst().orElseThrow();
+        Drop.Sku sku = drop.skuById(order.skuId()).orElseThrow();
         String invoice = invoices.issue(order, clock.instant());
         Customer customer = customers.findById(order.customerId()).orElseThrow();
         once(order.id(), "order_confirmation", customer.email(), () -> notifier.send(customer.email(),
@@ -130,7 +133,7 @@ public class FulfilmentHandler {
     }
 
     /** Sends an email kind at most once per order (the row is claimed first; a failed send rolls it back). */
-    private void once(UUID orderId, String kind, String recipient, java.util.function.Supplier<String> send) {
+    private void once(UUID orderId, String kind, String recipient, Supplier<String> send) {
         int claimed = jdbc.sql("insert into notifications (order_id, kind, recipient) values (?, ?, ?) on conflict do nothing")
                 .params(orderId, kind, recipient).update();
         if (claimed == 1) {

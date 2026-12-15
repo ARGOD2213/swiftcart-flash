@@ -4,6 +4,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -60,22 +62,28 @@ class CheckoutController {
         IdempotencyService.validate(key);
         UUID customer = CurrentCustomer.id(auth);
         Drop drop = drops.visibleBySlug(slug);
-        String hash = hash(slug, body);
+        // fingerprint of the request body: the same key with a different body is a client bug (422), not a retry
+        String requestHash = hash(slug, body);
+
+        // 1. The shopper must have come through the waiting room for this drop.
         try {
             entryTokens.verify(entryToken, customer, drop.id());
-        } catch (ApiException e) {
+        } catch (ApiException entryTokenProblem) {
             // a retry of a checkout that already completed still gets its order, even after the entry token expired
-            Optional<IdempotencyService.Stored> done = idempotency.completed(customer, key, hash);
-            if (done.isPresent()) {
-                return replay(done.get());
+            Optional<IdempotencyService.Stored> finished = idempotency.completed(customer, key, requestHash);
+            if (finished.isPresent()) {
+                return replay(finished.get());
             }
-            throw e;
+            throw entryTokenProblem;
         }
 
-        Optional<IdempotencyService.Stored> stored = idempotency.begin(customer, key, hash);
-        if (stored.isPresent()) {
-            return replay(stored.get());
+        // 2. Claim the idempotency key. If someone already used it, replay their stored answer instead of working.
+        Optional<IdempotencyService.Stored> earlierAnswer = idempotency.begin(customer, key, requestHash);
+        if (earlierAnswer.isPresent()) {
+            return replay(earlierAnswer.get());
         }
+
+        // 3. We own the key: do the checkout and store the answer against the key.
         try {
             OrderView order = checkout.checkout(drop, customer, key, body);
             String response = write(order);
@@ -83,9 +91,10 @@ class CheckoutController {
             return ResponseEntity.status(HttpStatus.CREATED).contentType(MediaType.APPLICATION_JSON).body(response);
         } catch (ApiException e) {
             if (e.status().is4xxClientError()) {
-                // a definite answer for this request: retries with the same key get it too
+                // a definite answer for this request (sold out, limit reached...): retries with the same key get it too
                 idempotency.complete(customer, key, e.status().value(), problemJson(e));
             } else {
+                // a temporary problem (Redis/DB down): forget the key so the client's retry can do the work
                 idempotency.release(customer, key);
             }
             throw e;
@@ -95,9 +104,9 @@ class CheckoutController {
         }
     }
 
-    private static ResponseEntity<String> replay(IdempotencyService.Stored s) {
-        return ResponseEntity.status(s.status()).contentType(MediaType.APPLICATION_JSON)
-                .header("Idempotent-Replayed", "true").body(s.body());
+    private static ResponseEntity<String> replay(IdempotencyService.Stored stored) {
+        return ResponseEntity.status(stored.status()).contentType(MediaType.APPLICATION_JSON)
+                .header("Idempotent-Replayed", "true").body(stored.body());
     }
 
     private String hash(String slug, CheckoutRequest body) {
@@ -110,22 +119,23 @@ class CheckoutController {
         }
     }
 
-    private String write(Object o) {
+    private String write(Object value) {
         try {
-            return json.writeValueAsString(o);
+            return json.writeValueAsString(value);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException(e);
         }
     }
 
     private String problemJson(ApiException e) {
-        java.util.Map<String, Object> p = new java.util.LinkedHashMap<>();
-        p.put("type", "about:blank");
-        p.put("title", e.status().getReasonPhrase());
-        p.put("status", e.status().value());
-        p.put("detail", e.getMessage());
-        p.put("code", e.code());
-        p.putAll(e.extras());
-        return write(p);
+        // same shape as ApiExceptionHandler's problem+json, so a replayed error looks like the original one
+        Map<String, Object> problem = new LinkedHashMap<>();
+        problem.put("type", "about:blank");
+        problem.put("title", e.status().getReasonPhrase());
+        problem.put("status", e.status().value());
+        problem.put("detail", e.getMessage());
+        problem.put("code", e.code());
+        problem.putAll(e.extras());
+        return write(problem);
     }
 }

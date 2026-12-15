@@ -33,9 +33,12 @@ class WebhookController {
             return ResponseEntity.badRequest().body(Map.of("code", "empty_body"));
         }
         try {
-            WebhookService.Result r = webhooks.handle(gateway, body, headers);
-            return ResponseEntity.ok(Map.of("eventId", r.eventId(), "status", r.status(),
-                    "outcome", r.outcome() == null ? "none" : r.outcome().name()));
+            WebhookService.Result result = webhooks.handle(gateway, body, headers);
+            String outcome = "none";
+            if (result.outcome() != null) {
+                outcome = result.outcome().name();
+            }
+            return ResponseEntity.ok(Map.of("eventId", result.eventId(), "status", result.status(), "outcome", outcome));
         } catch (PaymentGateway.InvalidSignatureException e) {
             return ResponseEntity.badRequest().body(Map.of("code", "invalid_signature", "detail", e.getMessage()));
         }

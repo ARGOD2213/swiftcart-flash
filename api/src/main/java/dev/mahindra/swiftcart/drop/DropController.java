@@ -3,6 +3,7 @@ package dev.mahindra.swiftcart.drop;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -36,30 +37,36 @@ class DropController {
     @GetMapping
     ResponseEntity<List<DropView>> list() {
         Instant now = clock.instant();
-        List<DropView> views = repository.findVisible().stream().map(d -> DropView.of(d, now)).toList();
+        List<DropView> views = new ArrayList<>();
+        for (Drop drop : repository.findVisible()) {
+            views.add(DropView.of(drop, now));
+        }
         return ResponseEntity.ok().cacheControl(CacheControl.maxAge(Duration.ofSeconds(30)).cachePublic()).body(views);
     }
 
     @GetMapping("/{slug}")
     ResponseEntity<DropView> get(@PathVariable String slug) {
-        Drop d = catalog.visibleBySlug(slug);
+        Drop drop = catalog.visibleBySlug(slug);
         return ResponseEntity.ok().cacheControl(CacheControl.maxAge(Duration.ofSeconds(30)).cachePublic())
-                .body(DropView.of(d, clock.instant()));
+                .body(DropView.of(drop, clock.instant()));
     }
 
     /** Live stock. Cached for one second at the edge: a million refreshes become one origin hit per second. */
     @GetMapping("/{slug}/stock")
     ResponseEntity<StockView> stock(@PathVariable String slug) {
-        Drop d = catalog.visibleBySlug(slug);
+        Drop drop = catalog.visibleBySlug(slug);
         Instant now = clock.instant();
         StockView view;
         try {
-            InventoryService.Stock s = inventory.stock(d.id());
-            String state = s.soldOut() && d.phase(now) != Drop.Phase.ENDED ? "SOLD_OUT" : d.phase(now).name();
-            view = new StockView(state, s.available(), s.pendingReservations(), now);
+            InventoryService.Stock stock = inventory.stock(drop.id());
+            String state = drop.phase(now).name();
+            if (stock.soldOut() && drop.phase(now) != Drop.Phase.ENDED) {
+                state = "SOLD_OUT";
+            }
+            view = new StockView(state, stock.available(), stock.pendingReservations(), now);
         } catch (ApiException e) {
-            // stock is a nice-to-have on the page; the drop page still renders with "unknown"
-            view = new StockView(d.phase(now).name(), Map.of(), 0, now);
+            // Redis is down: stock is a nice-to-have on the page; the drop page still renders with "unknown"
+            view = new StockView(drop.phase(now).name(), Map.of(), 0, now);
         }
         return ResponseEntity.ok().cacheControl(CacheControl.maxAge(Duration.ofSeconds(1)).cachePublic()).body(view);
     }
@@ -68,10 +75,14 @@ class DropController {
             Instant opensAt, Instant closesAt, int perCustomerLimit, int reservationTtlSeconds, String phase,
             List<SkuView> skus) {
 
-        static DropView of(Drop d, Instant now) {
-            return new DropView(d.slug(), d.name(), d.description(), d.imageUrl(), d.queueOpensAt(), d.opensAt(),
-                    d.closesAt(), d.perCustomerLimit(), d.reservationTtlSeconds(), d.phase(now).name(),
-                    d.skus().stream().map(s -> new SkuView(s.code(), s.name(), s.priceMinor(), s.currency(), s.initialStock())).toList());
+        static DropView of(Drop drop, Instant now) {
+            List<SkuView> skus = new ArrayList<>();
+            for (Drop.Sku sku : drop.skus()) {
+                skus.add(new SkuView(sku.code(), sku.name(), sku.priceMinor(), sku.currency(), sku.initialStock()));
+            }
+            return new DropView(drop.slug(), drop.name(), drop.description(), drop.imageUrl(), drop.queueOpensAt(),
+                    drop.opensAt(), drop.closesAt(), drop.perCustomerLimit(), drop.reservationTtlSeconds(),
+                    drop.phase(now).name(), skus);
         }
     }
 

@@ -33,7 +33,10 @@ public class WebhookService {
         if (event.payment().isEmpty()) {
             return new Result(event.eventId(), "ignored", null);
         }
+        // De-duplication and the payment's effects commit together: if apply() throws, the processed_webhooks row
+        // rolls back too, the gateway gets a 503 and its retry is processed normally.
         Result result = tx.execute(status -> {
+            // INSERT ... ON CONFLICT DO NOTHING on (gateway, event_id): only the first delivery gets "1 row inserted"
             if (!payments.firstDelivery(gatewayName, event.eventId(), event.type())) {
                 return new Result(event.eventId(), "duplicate", null);
             }
@@ -43,9 +46,20 @@ public class WebhookService {
         if (result != null && result.outcome() == PaymentService.Outcome.CAPTURE_NEEDED) {
             capture(gateway, event.payment().get());
         }
-        log.info("{} webhook {} ({}): {} {}", gatewayName, event.eventId(), event.type(),
-                result == null ? "?" : result.status(), result == null || result.outcome() == null ? "" : result.outcome());
+        logResult(gatewayName, event, result);
         return result;
+    }
+
+    private static void logResult(String gatewayName, PaymentGateway.WebhookEvent event, Result result) {
+        String status = "?";
+        String outcome = "";
+        if (result != null) {
+            status = result.status();
+            if (result.outcome() != null) {
+                outcome = result.outcome().name();
+            }
+        }
+        log.info("{} webhook {} ({}): {} {}", gatewayName, event.eventId(), event.type(), status, outcome);
     }
 
     /**

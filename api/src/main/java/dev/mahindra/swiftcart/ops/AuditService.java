@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -58,8 +59,12 @@ public class AuditService {
             boolean skuOversold = paid > s.initialStock();
             // Redis may briefly hold reservations whose orders aren't written yet; it must never show more than expected
             boolean skuConsistent = redis != null && redis <= expected && redis >= 0;
-            oversold |= skuOversold;
-            consistent &= skuConsistent;
+            if (skuOversold) {
+                oversold = true;
+            }
+            if (!skuConsistent) {
+                consistent = false;
+            }
             skus.add(new SkuLine(s.code(), s.initialStock(), paid, pending, redis, expected, skuOversold, skuConsistent));
         }
         long customersOverLimit = count("""
@@ -86,7 +91,7 @@ public class AuditService {
                 select count(*) from payments p join orders o on o.id = p.order_id
                 where o.drop_id = ? and p.status in ('REFUND_PENDING', 'REFUNDED')
                 """, drop.id());
-        Map<String, Long> statuses = new java.util.TreeMap<>();
+        Map<String, Long> statuses = new TreeMap<>();
         jdbc.sql("select status, count(*) as n from orders where drop_id = ? group by status").param(drop.id())
                 .query(rs -> {
                     statuses.put(rs.getString("status"), rs.getLong("n"));

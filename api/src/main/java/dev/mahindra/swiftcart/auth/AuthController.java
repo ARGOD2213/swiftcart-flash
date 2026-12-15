@@ -61,6 +61,7 @@ class AuthController {
         try {
             customers.insert(customer);
         } catch (DuplicateKeyException e) {
+            // unique index on lower(email): two parallel sign-ups with the same email -> exactly one wins
             throw ApiException.conflict("email_taken", "An account with this email already exists");
         }
         return ResponseEntity.status(HttpStatus.CREATED).body(session(customer));
@@ -75,8 +76,13 @@ class AuthController {
                     "Too many failed logins for this account. Try again later.").retryAfter(wait);
         }
         Customer customer = customers.findByEmail(email).orElse(null);
-        boolean ok = passwords.matches(body.password(), customer == null ? DUMMY_HASH : customer.passwordHash());
-        if (customer == null || !ok) {
+        // always run bcrypt (against a dummy hash for unknown emails) so response time doesn't reveal which emails exist
+        String hashToCheck = DUMMY_HASH;
+        if (customer != null) {
+            hashToCheck = customer.passwordHash();
+        }
+        boolean passwordMatches = passwords.matches(body.password(), hashToCheck);
+        if (customer == null || !passwordMatches) {
             throttle.failed(email);
             throw new ApiException(HttpStatus.UNAUTHORIZED, "invalid_credentials", "Email or password is wrong");
         }
@@ -91,14 +97,14 @@ class AuthController {
 
     @GetMapping("/me")
     Profile me(JwtAuthenticationToken auth) {
-        Customer c = customers.findById(CurrentCustomer.id(auth))
+        Customer customer = customers.findById(CurrentCustomer.id(auth))
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "account_missing", "This account no longer exists"));
-        return Profile.of(c);
+        return Profile.of(customer);
     }
 
-    private Session session(Customer c) {
-        TokenService.IssuedToken token = tokens.issue(c);
-        return new Session(token.token(), token.expiresAt(), Profile.of(c));
+    private Session session(Customer customer) {
+        TokenService.IssuedToken token = tokens.issue(customer);
+        return new Session(token.token(), token.expiresAt(), Profile.of(customer));
     }
 
     record Register(@NotBlank @Email @Size(max = 254) String email,
@@ -113,8 +119,8 @@ class AuthController {
     }
 
     record Profile(UUID id, String email, String name, String role) {
-        static Profile of(Customer c) {
-            return new Profile(c.id(), c.email(), c.name(), c.role());
+        static Profile of(Customer customer) {
+            return new Profile(customer.id(), customer.email(), customer.name(), customer.role());
         }
     }
 }

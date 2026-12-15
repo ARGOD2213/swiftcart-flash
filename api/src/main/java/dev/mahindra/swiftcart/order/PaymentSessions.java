@@ -40,14 +40,20 @@ public class PaymentSessions {
         try {
             return Optional.ofNullable(tx.execute(status -> {
                 Order locked = orders.lock(order.id()).orElseThrow();
+                // re-check after taking the lock: another request may have created the session while we waited
                 if (locked.gatewayOrderId() != null) {
                     return existing(gateway, locked);
                 }
                 if (locked.status() != Order.Status.PENDING_PAYMENT) {
                     return null;
                 }
-                String skuName = drop.skus().stream().filter(s -> s.id().equals(order.skuId())).findFirst()
-                        .map(Drop.Sku::name).orElse("Item");
+                String skuName = "Item";
+                Optional<Drop.Sku> sku = drop.skuById(order.skuId());
+                if (sku.isPresent()) {
+                    skuName = sku.get().name();
+                }
+                // The gateway is called while the order row is locked (SELECT ... FOR UPDATE above): a second
+                // "pay" click waits here, then sees gateway_order_id already set and reuses the same session.
                 PaymentGateway.Session session = gateway.createSession(locked, skuName);
                 orders.setGatewayOrder(locked.id(), session.gatewayOrderId(), session.checkoutUrl());
                 return session;

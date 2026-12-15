@@ -2,9 +2,7 @@ package dev.mahindra.swiftcart.ops;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.util.Comparator;
 import java.util.Map;
-import java.util.Optional;
 
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
@@ -35,15 +33,25 @@ class ScalingController {
     @GetMapping("/internal/scaling")
     Map<String, Object> scaling() {
         Instant now = clock.instant();
-        Optional<Drop> busiest = drops.findActive(now).stream()
-                .filter(d -> !now.isBefore(d.opensAt().minus(scaling.lead())) && now.isBefore(d.closesAt()))
-                .max(Comparator.comparingInt(Drop::expectedPeakRps));
-        int replicas = busiest
-                .map(d -> (int) Math.ceil((double) d.expectedPeakRps() / Math.max(1, scaling.rpsPerPod())))
-                .map(r -> Math.max(scaling.minReplicas(), Math.min(scaling.maxReplicas(), r)))
-                .orElse(scaling.minReplicas());
+        // the busiest drop that is about to open (within the lead time) or is live right now
+        Drop busiest = null;
+        for (Drop drop : drops.findActive(now)) {
+            boolean warmUpStarted = !now.isBefore(drop.opensAt().minus(scaling.lead()));
+            boolean stillOpen = now.isBefore(drop.closesAt());
+            if (warmUpStarted && stillOpen) {
+                if (busiest == null || drop.expectedPeakRps() > busiest.expectedPeakRps()) {
+                    busiest = drop;
+                }
+            }
+        }
+        if (busiest == null) {
+            return Map.of("checkoutReplicas", scaling.minReplicas(), "reason", "no drop soon");
+        }
+        int rpsPerPod = Math.max(1, scaling.rpsPerPod());
+        int needed = (int) Math.ceil((double) busiest.expectedPeakRps() / rpsPerPod);
+        int replicas = Math.max(scaling.minReplicas(), Math.min(scaling.maxReplicas(), needed));
         return Map.of(
                 "checkoutReplicas", replicas,
-                "reason", busiest.map(d -> "drop " + d.slug() + " expects " + d.expectedPeakRps() + " rps").orElse("no drop soon"));
+                "reason", "drop " + busiest.slug() + " expects " + busiest.expectedPeakRps() + " rps");
     }
 }

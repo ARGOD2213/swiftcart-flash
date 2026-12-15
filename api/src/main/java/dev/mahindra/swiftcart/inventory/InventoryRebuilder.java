@@ -3,6 +3,7 @@ package dev.mahindra.swiftcart.inventory;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,82 +50,133 @@ public class InventoryRebuilder {
         this.clock = clock;
     }
 
-    public Result rebuild(Drop d) {
-        UUID drop = d.id();
-        // one rebuild per drop at a time, across all pods
+    public Result rebuild(Drop drop) {
+        // The work runs inside a DB transaction only so that the advisory lock below lives exactly as long as it.
         Result result = tx.execute(status -> {
-            if (!locks.tryTransactionLock("rebuild:" + drop)) {
-                log.info("Drop {} is already being rebuilt by another instance", d.slug());
+            // one rebuild per drop at a time, across all pods (pg_try_advisory_xact_lock, released at commit)
+            if (!locks.tryTransactionLock("rebuild:" + drop.id())) {
+                log.info("Drop {} is already being rebuilt by another instance", drop.slug());
                 return null;
             }
-            redis.opsForHash().put(Keys.meta(drop), "state", "REBUILDING");
-            Instant now = clock.instant();
-            List<OrderRepository.Holding> holdings = orders.holdings(drop, now);
-
-            Map<UUID, String> skuCodes = new HashMap<>();
-            Map<String, Long> stock = new HashMap<>();
-            d.skus().forEach(s -> {
-                skuCodes.put(s.id(), s.code());
-                stock.put(s.code(), (long) s.initialStock());
-            });
-            Map<String, Long> byCustomer = new HashMap<>();
-            Map<String, Long> byPhone = new HashMap<>();
-            for (OrderRepository.Holding h : holdings) {
-                stock.merge(skuCodes.get(h.skuId()), (long) -h.quantity(), Long::sum);
-                byCustomer.merge(h.customerId().toString(), (long) h.quantity(), Long::sum);
-                byPhone.merge(h.phone(), (long) h.quantity(), Long::sum);
-            }
-            long oversold = stock.values().stream().filter(v -> v < 0).mapToLong(v -> -v).sum();
-            if (oversold > 0) {
-                log.error("Drop {}: the order log holds {} more units than exist. Stock is clamped to 0.", d.slug(), oversold);
-            }
-            stock.replaceAll((k, v) -> Math.max(0, v));
-
-            long expireAt = InventoryService.expireAt(d);
-            deleteReservations(drop);
-            redis.delete(List.of(Keys.stock(drop), Keys.heldByCustomer(drop), Keys.heldByPhone(drop), Keys.expiry(drop)));
-            stock.forEach((code, units) -> redis.opsForHash().put(Keys.stock(drop), code, String.valueOf(units)));
-            byCustomer.forEach((c, units) -> redis.opsForHash().put(Keys.heldByCustomer(drop), c, String.valueOf(units)));
-            byPhone.forEach((p, units) -> redis.opsForHash().put(Keys.heldByPhone(drop), p, String.valueOf(units)));
-            int pending = 0;
-            for (OrderRepository.Holding h : holdings) {
-                boolean held = h.status() == Order.Status.PENDING_PAYMENT;
-                String key = Keys.reservation(drop, h.reservationId());
-                redis.opsForHash().putAll(key, Map.of(
-                        "sku", skuCodes.get(h.skuId()),
-                        "qty", String.valueOf(h.quantity()),
-                        "cust", h.customerId().toString(),
-                        "phone", h.phone(),
-                        "state", held ? "R" : "C",
-                        "exp", String.valueOf(h.reservedUntil().toEpochMilli())));
-                redis.expireAt(key, Instant.ofEpochMilli(expireAt));
-                if (held) {
-                    redis.opsForZSet().add(Keys.expiry(drop), h.reservationId().toString(), h.reservedUntil().toEpochMilli());
-                    pending++;
-                }
-            }
-            for (String key : List.of(Keys.stock(drop), Keys.heldByCustomer(drop), Keys.heldByPhone(drop), Keys.expiry(drop))) {
-                redis.expireAt(key, Instant.ofEpochMilli(expireAt));
-            }
-            redis.opsForHash().putAll(Keys.meta(drop), Map.of(
-                    "opens", String.valueOf(d.opensAt().toEpochMilli()),
-                    "closes", String.valueOf(d.closesAt().toEpochMilli()),
-                    "limit", String.valueOf(d.perCustomerLimit()),
-                    "ttl", String.valueOf(d.reservationTtl().toMillis()),
-                    "expireAt", String.valueOf(expireAt),
-                    "state", "READY"));
-            redis.expireAt(Keys.meta(drop), Instant.ofEpochMilli(expireAt));
-            log.info("Rebuilt inventory of drop {}: stock {}, {} live reservations, {} paid holdings", d.slug(), stock,
-                    pending, holdings.size() - pending);
-            return new Result(Map.copyOf(stock), pending, holdings.size() - pending, oversold);
+            // while REBUILDING every Lua script answers NOT_READY, so checkout returns 503 instead of selling
+            redis.opsForHash().put(Keys.meta(drop.id()), "state", "REBUILDING");
+            List<OrderRepository.Holding> holdings = orders.holdings(drop.id(), clock.instant());
+            return rebuildFrom(drop, holdings);
         });
-        return result == null ? new Result(Map.of(), 0, 0, 0) : result;
+        if (result == null) {
+            return new Result(Map.of(), 0, 0, 0);
+        }
+        return result;
+    }
+
+    private Result rebuildFrom(Drop drop, List<OrderRepository.Holding> holdings) {
+        UUID dropId = drop.id();
+        Map<UUID, String> skuCodeById = new HashMap<>();
+        Map<String, Long> stock = new HashMap<>();
+        for (Drop.Sku sku : drop.skus()) {
+            skuCodeById.put(sku.id(), sku.code());
+            stock.put(sku.code(), (long) sku.initialStock());
+        }
+
+        // stock left = initial stock - units held by orders; held per customer / phone = sum of their orders
+        Map<String, Long> heldByCustomer = new HashMap<>();
+        Map<String, Long> heldByPhone = new HashMap<>();
+        for (OrderRepository.Holding holding : holdings) {
+            String skuCode = skuCodeById.get(holding.skuId());
+            stock.put(skuCode, stock.get(skuCode) - holding.quantity());
+            addTo(heldByCustomer, holding.customerId().toString(), holding.quantity());
+            addTo(heldByPhone, holding.phone(), holding.quantity());
+        }
+        long oversold = clampNegativeStockToZero(drop, stock);
+
+        long expireAt = InventoryService.expireAt(drop);
+        deleteReservations(dropId);
+        redis.delete(List.of(Keys.stock(dropId), Keys.heldByCustomer(dropId), Keys.heldByPhone(dropId), Keys.expiry(dropId)));
+        writeHash(Keys.stock(dropId), stock);
+        writeHash(Keys.heldByCustomer(dropId), heldByCustomer);
+        writeHash(Keys.heldByPhone(dropId), heldByPhone);
+        int pending = writeReservations(dropId, holdings, skuCodeById, expireAt);
+        for (String key : List.of(Keys.stock(dropId), Keys.heldByCustomer(dropId), Keys.heldByPhone(dropId), Keys.expiry(dropId))) {
+            redis.expireAt(key, Instant.ofEpochMilli(expireAt));
+        }
+        markReady(drop, expireAt);
+
+        int paid = holdings.size() - pending;
+        log.info("Rebuilt inventory of drop {}: stock {}, {} live reservations, {} paid holdings", drop.slug(), stock,
+                pending, paid);
+        return new Result(Map.copyOf(stock), pending, paid, oversold);
+    }
+
+    /** Returns how many units the order log holds beyond the real stock (should always be 0). */
+    private static long clampNegativeStockToZero(Drop drop, Map<String, Long> stock) {
+        long oversold = 0;
+        for (Map.Entry<String, Long> entry : stock.entrySet()) {
+            if (entry.getValue() < 0) {
+                oversold += -entry.getValue();
+                entry.setValue(0L);
+            }
+        }
+        if (oversold > 0) {
+            log.error("Drop {}: the order log holds {} more units than exist. Stock is clamped to 0.", drop.slug(), oversold);
+        }
+        return oversold;
+    }
+
+    /** Recreates one reservation hash per order; unpaid ones also go back into the expiry set for the reaper. */
+    private int writeReservations(UUID dropId, List<OrderRepository.Holding> holdings, Map<UUID, String> skuCodeById,
+            long expireAt) {
+        int pending = 0;
+        for (OrderRepository.Holding holding : holdings) {
+            boolean unpaid = holding.status() == Order.Status.PENDING_PAYMENT;
+            String reservationState = unpaid ? "R" : "C"; // R = reserved (unpaid), C = confirmed (paid)
+            String key = Keys.reservation(dropId, holding.reservationId());
+            redis.opsForHash().putAll(key, Map.of(
+                    "sku", skuCodeById.get(holding.skuId()),
+                    "qty", String.valueOf(holding.quantity()),
+                    "cust", holding.customerId().toString(),
+                    "phone", holding.phone(),
+                    "state", reservationState,
+                    "exp", String.valueOf(holding.reservedUntil().toEpochMilli())));
+            redis.expireAt(key, Instant.ofEpochMilli(expireAt));
+            if (unpaid) {
+                redis.opsForZSet().add(Keys.expiry(dropId), holding.reservationId().toString(),
+                        holding.reservedUntil().toEpochMilli());
+                pending++;
+            }
+        }
+        return pending;
+    }
+
+    /** Writes the drop's settings back and flips the state to READY, which re-opens checkout. */
+    private void markReady(Drop drop, long expireAt) {
+        redis.opsForHash().putAll(Keys.meta(drop.id()), Map.of(
+                "opens", String.valueOf(drop.opensAt().toEpochMilli()),
+                "closes", String.valueOf(drop.closesAt().toEpochMilli()),
+                "limit", String.valueOf(drop.perCustomerLimit()),
+                "ttl", String.valueOf(drop.reservationTtl().toMillis()),
+                "expireAt", String.valueOf(expireAt),
+                "state", "READY"));
+        redis.expireAt(Keys.meta(drop.id()), Instant.ofEpochMilli(expireAt));
+    }
+
+    private void writeHash(String key, Map<String, Long> values) {
+        for (Map.Entry<String, Long> entry : values.entrySet()) {
+            redis.opsForHash().put(key, entry.getKey(), String.valueOf(entry.getValue()));
+        }
+    }
+
+    private static void addTo(Map<String, Long> totals, String key, long amount) {
+        Long current = totals.get(key);
+        if (current == null) {
+            current = 0L;
+        }
+        totals.put(key, current + amount);
     }
 
     private void deleteReservations(UUID drop) {
         ScanOptions options = ScanOptions.scanOptions().match(Keys.reservationPattern(drop)).count(500).build();
         try (Cursor<String> cursor = redis.scan(options)) {
-            Set<String> batch = new java.util.HashSet<>();
+            Set<String> batch = new HashSet<>();
             while (cursor.hasNext()) {
                 batch.add(cursor.next());
                 if (batch.size() == 500) {

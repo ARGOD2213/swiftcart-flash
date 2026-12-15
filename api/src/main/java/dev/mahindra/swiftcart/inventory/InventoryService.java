@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
@@ -47,91 +48,127 @@ public class InventoryService {
     }
 
     /** Loads stock. Returns false if the drop was already armed (its live stock is left untouched). */
-    public boolean arm(Drop d) {
-        List<String> args = new ArrayList<>(List.of(
-                String.valueOf(d.opensAt().toEpochMilli()),
-                String.valueOf(d.closesAt().toEpochMilli()),
-                String.valueOf(d.perCustomerLimit()),
-                String.valueOf(d.reservationTtl().toMillis()),
-                String.valueOf(expireAt(d))));
-        d.skus().forEach(s -> {
-            args.add(s.code());
-            args.add(String.valueOf(s.initialStock()));
-        });
-        String result = call(() -> redis.execute(ARM, List.of(Keys.meta(d.id()), Keys.stock(d.id())), args.toArray()));
+    public boolean arm(Drop drop) {
+        List<String> args = new ArrayList<>();
+        args.add(String.valueOf(drop.opensAt().toEpochMilli()));
+        args.add(String.valueOf(drop.closesAt().toEpochMilli()));
+        args.add(String.valueOf(drop.perCustomerLimit()));
+        args.add(String.valueOf(drop.reservationTtl().toMillis()));
+        args.add(String.valueOf(expireAt(drop)));
+        for (Drop.Sku sku : drop.skus()) {
+            args.add(sku.code());
+            args.add(String.valueOf(sku.initialStock()));
+        }
+        List<String> keys = List.of(Keys.meta(drop.id()), Keys.stock(drop.id()));
+        String result = callRedis(() -> redis.execute(ARM, keys, args.toArray()));
         return "ARMED".equals(result);
     }
 
+    /**
+     * Runs reserve.lua. Redis executes a Lua script as one command, so no other buyer's script can run between
+     * "is there stock?" and "take it": that is what makes overselling impossible without any lock.
+     */
     @SuppressWarnings("unchecked")
     public ReserveResult reserve(UUID drop, String sku, int quantity, UUID customer, String phone, UUID reservation) {
-        List<Object> r = call(() -> redis.execute(RESERVE,
-                List.of(Keys.meta(drop), Keys.stock(drop), Keys.heldByCustomer(drop), Keys.heldByPhone(drop),
-                        Keys.reservation(drop, reservation), Keys.expiry(drop)),
+        List<String> keys = List.of(Keys.meta(drop), Keys.stock(drop), Keys.heldByCustomer(drop), Keys.heldByPhone(drop),
+                Keys.reservation(drop, reservation), Keys.expiry(drop));
+        List<Object> reply = callRedis(() -> redis.execute(RESERVE, keys,
                 sku, String.valueOf(quantity), customer.toString(), phone, reservation.toString()));
-        long expires = num(r.get(2));
-        return new ReserveResult(ReserveResult.Code.valueOf(String.valueOf(r.get(0))), num(r.get(1)),
-                expires > 0 ? Instant.ofEpochMilli(expires) : null);
+        ReserveResult.Code code = ReserveResult.Code.valueOf(String.valueOf(reply.get(0)));
+        long value = toLong(reply.get(1));
+        long expiresAtMillis = toLong(reply.get(2));
+        Instant expiresAt = null;
+        if (expiresAtMillis > 0) {
+            expiresAt = Instant.ofEpochMilli(expiresAtMillis);
+        }
+        return new ReserveResult(code, value, expiresAt);
     }
 
     /** {@code onlyIfExpired}: the reaper's mode; a cancel releases a held reservation immediately. */
     @SuppressWarnings("unchecked")
     public ReleaseResult release(UUID drop, UUID reservation, boolean onlyIfExpired) {
-        List<Object> r = call(() -> redis.execute(RELEASE,
-                List.of(Keys.meta(drop), Keys.stock(drop), Keys.heldByCustomer(drop), Keys.heldByPhone(drop),
-                        Keys.reservation(drop, reservation), Keys.expiry(drop)),
-                reservation.toString(), onlyIfExpired ? "expire" : "cancel"));
-        return ReleaseResult.valueOf(String.valueOf(r.get(0)));
+        List<String> keys = List.of(Keys.meta(drop), Keys.stock(drop), Keys.heldByCustomer(drop), Keys.heldByPhone(drop),
+                Keys.reservation(drop, reservation), Keys.expiry(drop));
+        // "expire" = only if the hold time is really up (reaper); "cancel" = release now (shopper cancelled)
+        String releaseMode = onlyIfExpired ? "expire" : "cancel";
+        List<Object> reply = callRedis(() -> redis.execute(RELEASE, keys, reservation.toString(), releaseMode));
+        return ReleaseResult.valueOf(String.valueOf(reply.get(0)));
     }
 
     public ConfirmResult confirm(UUID drop, UUID reservation) {
-        String r = call(() -> redis.execute(CONFIRM,
-                List.of(Keys.meta(drop), Keys.reservation(drop, reservation), Keys.expiry(drop)), reservation.toString()));
-        return ConfirmResult.valueOf(r);
+        List<String> keys = List.of(Keys.meta(drop), Keys.reservation(drop, reservation), Keys.expiry(drop));
+        String reply = callRedis(() -> redis.execute(CONFIRM, keys, reservation.toString()));
+        return ConfirmResult.valueOf(reply);
     }
 
     /** Units left per SKU code, in SKU order of the map Redis returns. Empty if the drop isn't loaded. */
     public Map<String, Long> available(UUID drop) {
-        Map<Object, Object> raw = call(() -> redis.opsForHash().entries(Keys.stock(drop)));
-        Map<String, Long> out = new LinkedHashMap<>();
-        raw.forEach((k, v) -> out.put(String.valueOf(k), Long.parseLong(String.valueOf(v))));
-        return out;
+        Map<Object, Object> raw = callRedis(() -> redis.opsForHash().entries(Keys.stock(drop)));
+        Map<String, Long> unitsBySku = new LinkedHashMap<>();
+        for (Map.Entry<Object, Object> entry : raw.entrySet()) {
+            unitsBySku.put(String.valueOf(entry.getKey()), Long.parseLong(String.valueOf(entry.getValue())));
+        }
+        return unitsBySku;
     }
 
     /** Held-but-unpaid reservations. While any exist, sold-out units may still come back. */
     public long pendingReservations(UUID drop) {
-        Long n = call(() -> redis.opsForZSet().zCard(Keys.expiry(drop)));
-        return n == null ? 0 : n;
+        Long count = callRedis(() -> redis.opsForZSet().zCard(Keys.expiry(drop)));
+        if (count == null) {
+            return 0;
+        }
+        return count;
     }
 
     public String state(UUID drop) {
-        Object s = call(() -> redis.opsForHash().get(Keys.meta(drop), "state"));
-        return s == null ? "MISSING" : String.valueOf(s);
+        Object state = callRedis(() -> redis.opsForHash().get(Keys.meta(drop), "state"));
+        if (state == null) {
+            return "MISSING";
+        }
+        return String.valueOf(state);
     }
 
     /** Reservation ids whose hold time is up, oldest first. */
     public List<UUID> due(UUID drop, Instant now, int max) {
-        Set<String> ids = call(() -> redis.opsForZSet().rangeByScore(Keys.expiry(drop), 0, now.toEpochMilli(), 0, max));
-        return ids == null ? List.of() : ids.stream().map(UUID::fromString).toList();
+        // the expiry sorted set is scored by "hold ends at" millis, so this is "everything that ended before now"
+        Set<String> ids = callRedis(() -> redis.opsForZSet().rangeByScore(Keys.expiry(drop), 0, now.toEpochMilli(), 0, max));
+        List<UUID> due = new ArrayList<>();
+        if (ids == null) {
+            return due;
+        }
+        for (String id : ids) {
+            due.add(UUID.fromString(id));
+        }
+        return due;
     }
 
     public Stock stock(UUID drop) {
         Map<String, Long> available = available(drop);
         long pending = pendingReservations(drop);
-        long total = available.values().stream().mapToLong(Long::longValue).sum();
-        return new Stock(available, pending, total <= 0 && pending == 0 && !available.isEmpty());
+        long totalLeft = 0;
+        for (long units : available.values()) {
+            totalLeft += units;
+        }
+        // sold out only if nothing is left AND nothing is held (a held unit may come back when its hold expires)
+        boolean soldOut = totalLeft <= 0 && pending == 0 && !available.isEmpty();
+        return new Stock(available, pending, soldOut);
     }
 
-    static long expireAt(Drop d) {
-        return d.closesAt().toEpochMilli() + KEEP_AFTER_CLOSE_MS;
+    static long expireAt(Drop drop) {
+        return drop.closesAt().toEpochMilli() + KEEP_AFTER_CLOSE_MS;
     }
 
-    private static long num(Object o) {
-        return o instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(o));
+    private static long toLong(Object value) {
+        if (value instanceof Number number) {
+            return number.longValue();
+        }
+        return Long.parseLong(String.valueOf(value));
     }
 
-    private static <T> T call(java.util.function.Supplier<T> op) {
+    /** Every Redis call goes through here: a connection problem becomes a clean 503, never a guess. */
+    private static <T> T callRedis(Supplier<T> operation) {
         try {
-            return op.get();
+            return operation.get();
         } catch (DataAccessException e) {
             log.warn("Redis call failed: {}", e.getMessage());
             throw ApiException.unavailable("inventory_unavailable", "Inventory is briefly unavailable; retry in a moment");

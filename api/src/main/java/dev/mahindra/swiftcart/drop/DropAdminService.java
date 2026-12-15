@@ -2,6 +2,7 @@ package dev.mahindra.swiftcart.drop;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -44,23 +45,27 @@ public class DropAdminService {
             throw ApiException.badRequest("invalid_times", "The drop must close after it opens");
         }
         Set<String> codes = new HashSet<>();
-        for (NewSku s : req.skus()) {
-            if (!codes.add(s.code())) {
-                throw ApiException.badRequest("duplicate_sku", "SKU code " + s.code() + " appears twice");
+        for (NewSku sku : req.skus()) {
+            if (!codes.add(sku.code())) {
+                throw ApiException.badRequest("duplicate_sku", "SKU code " + sku.code() + " appears twice");
             }
         }
         UUID id = UUID.randomUUID();
-        List<Drop.Sku> skus = req.skus().stream()
-                .map(s -> new Drop.Sku(UUID.randomUUID(), id, s.code(), s.name(), s.priceMinor(),
-                        s.currency() == null ? "INR" : s.currency(), s.initialStock()))
-                .toList();
-        Drop d = new Drop(id, req.slug(), req.name(), req.description() == null ? "" : req.description(), req.imageUrl(),
-                req.queueOpensAt(), req.opensAt(), req.closesAt(), req.perCustomerLimit(), req.admitPerSecond(),
-                req.reservationTtlSeconds() == null ? 600 : req.reservationTtlSeconds(),
-                req.expectedPeakRps() == null ? 500 : req.expectedPeakRps(), "DRAFT", skus);
+        List<Drop.Sku> skus = new ArrayList<>();
+        for (NewSku sku : req.skus()) {
+            String currency = sku.currency() == null ? "INR" : sku.currency();
+            skus.add(new Drop.Sku(UUID.randomUUID(), id, sku.code(), sku.name(), sku.priceMinor(), currency, sku.initialStock()));
+        }
+        String description = req.description() == null ? "" : req.description();
+        int reservationTtlSeconds = req.reservationTtlSeconds() == null ? 600 : req.reservationTtlSeconds();
+        int expectedPeakRps = req.expectedPeakRps() == null ? 500 : req.expectedPeakRps();
+        Drop drop = new Drop(id, req.slug(), req.name(), description, req.imageUrl(), req.queueOpensAt(), req.opensAt(),
+                req.closesAt(), req.perCustomerLimit(), req.admitPerSecond(), reservationTtlSeconds, expectedPeakRps,
+                "DRAFT", skus);
         try {
-            return drops.insert(d);
+            return drops.insert(drop);
         } catch (DuplicateKeyException e) {
+            // drops.slug is UNIQUE in the database: two admins creating the same slug at once -> one gets 409
             throw ApiException.conflict("slug_taken", "A drop called " + req.slug() + " already exists");
         }
     }
@@ -70,26 +75,28 @@ public class DropAdminService {
      * is left alone (live stock is never reset); one whose Redis data is gone is rebuilt from the order log.
      */
     public Drop arm(UUID id) {
-        Drop d = drops.findById(id).orElseThrow(() -> ApiException.notFound("drop_not_found", "No such drop"));
+        Drop drop = drops.findById(id).orElseThrow(() -> ApiException.notFound("drop_not_found", "No such drop"));
         Instant now = clock.instant();
-        if ("SETTLED".equals(d.status())) {
+        if ("SETTLED".equals(drop.status())) {
             throw ApiException.conflict("drop_settled", "This drop is settled and can't be armed again");
         }
-        if (!now.isBefore(d.closesAt())) {
+        if (!now.isBefore(drop.closesAt())) {
             throw ApiException.conflict("drop_closed", "This drop has already closed");
         }
-        if (d.skus().isEmpty()) {
+        if (drop.skus().isEmpty()) {
             throw ApiException.badRequest("no_skus", "Add at least one SKU before arming");
         }
-        if ("DRAFT".equals(d.status())) {
-            inventory.arm(d);
+        if ("DRAFT".equals(drop.status())) {
+            // arm.lua never overwrites existing stock, and transition() is a conditional update (where status = 'DRAFT'),
+            // so two admins pressing "arm" at once can't load stock twice
+            inventory.arm(drop);
             drops.transition(id, "DRAFT", "ARMED");
-            log.info("Armed drop {} with {} SKUs", d.slug(), d.skus().size());
+            log.info("Armed drop {} with {} SKUs", drop.slug(), drop.skus().size());
         } else if ("MISSING".equals(inventory.state(id))) {
-            log.warn("Drop {} is armed but its inventory is missing from Redis; rebuilding from the order log", d.slug());
-            rebuilder.rebuild(d);
+            log.warn("Drop {} is armed but its inventory is missing from Redis; rebuilding from the order log", drop.slug());
+            rebuilder.rebuild(drop);
         }
-        catalog.evict(d);
+        catalog.evict(drop);
         return drops.findById(id).orElseThrow();
     }
 

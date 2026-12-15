@@ -85,12 +85,18 @@ public class EntryTokenService {
             jwt = decoder.decode(token);
         } catch (BadJwtException e) {
             boolean expired = e.getMessage() != null && e.getMessage().contains("expired");
-            throw new ApiException(HttpStatus.UNAUTHORIZED, expired ? "entry_token_expired" : "entry_token_invalid",
-                    expired ? "Your checkout window has closed; rejoin the waiting room" : "The entry token is not valid");
+            if (expired) {
+                throw new ApiException(HttpStatus.UNAUTHORIZED, "entry_token_expired",
+                        "Your checkout window has closed; rejoin the waiting room");
+            }
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "entry_token_invalid", "The entry token is not valid");
         } catch (JwtException e) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "entry_token_invalid", "The entry token is not valid");
         }
-        if (!customer.toString().equals(jwt.getSubject()) || !drop.toString().equals(jwt.getClaimAsString("drop"))) {
+        // a valid token, but issued to someone else or for another drop: we know who you are, so 403 (not 401)
+        boolean sameCustomer = customer.toString().equals(jwt.getSubject());
+        boolean sameDrop = drop.toString().equals(jwt.getClaimAsString("drop"));
+        if (!sameCustomer || !sameDrop) {
             throw new ApiException(HttpStatus.FORBIDDEN, "entry_token_mismatch", "This entry token belongs to another shopper or drop");
         }
     }

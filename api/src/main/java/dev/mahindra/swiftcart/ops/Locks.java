@@ -31,7 +31,15 @@ public class Locks {
      * once-a-second jobs (reaper, admissions, outbox relay) that should run on exactly one pod at a time.
      */
     public <T> T asLeader(String name, Supplier<T> job, T skipped) {
-        T result = tx.execute(status -> tryTransactionLock("leader:" + name) ? job.get() : skipped);
-        return result == null ? skipped : result;
+        T result = tx.execute(status -> {
+            if (tryTransactionLock("leader:" + name)) {
+                return job.get();
+            }
+            return skipped; // another pod holds the lock this round
+        });
+        if (result == null) {
+            return skipped;
+        }
+        return result;
     }
 }

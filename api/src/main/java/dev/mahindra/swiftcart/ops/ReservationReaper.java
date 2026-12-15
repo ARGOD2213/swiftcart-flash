@@ -60,31 +60,50 @@ public class ReservationReaper {
         Instant now = clock.instant();
         int released = 0;
         for (Drop drop : drops.findActive(now)) {
-            try {
-                for (UUID reservation : inventory.due(drop.id(), now, 500)) {
-                    ReleaseResult r = inventory.release(drop.id(), reservation, true);
-                    if (r == ReleaseResult.RELEASED || r == ReleaseResult.MISSING) {
-                        orders.expire(reservation);
-                        released += r == ReleaseResult.RELEASED ? 1 : 0;
-                    }
-                }
-            } catch (RuntimeException e) {
-                log.warn("Reaper skipped drop {}: {}", drop.slug(), e.getMessage());
-            }
+            released += releaseExpiredHolds(drop, now);
         }
-        for (Order o : orders.overdue(now.minus(SAFETY_NET_GRACE), 200)) {
-            try {
-                ReleaseResult r = inventory.release(o.dropId(), o.reservationId(), true);
-                if (r == ReleaseResult.RELEASED || r == ReleaseResult.MISSING) {
-                    orders.expire(o.reservationId());
-                }
-            } catch (RuntimeException e) {
-                log.warn("Safety net skipped order {}: {}", o.id(), e.getMessage());
-            }
-        }
+        releaseOverdueOrdersFromDatabase(now);
         if (released > 0) {
             log.info("Released {} expired reservations", released);
         }
         return released;
+    }
+
+    /** Pass 1 (normal path): read due reservation ids from the Redis expiry sorted set and release each one. */
+    private int releaseExpiredHolds(Drop drop, Instant now) {
+        int released = 0;
+        try {
+            for (UUID reservation : inventory.due(drop.id(), now, 500)) {
+                // release.lua re-checks "is it still unpaid and really expired?" atomically, so a payment that
+                // confirmed the reservation a moment ago is never undone here
+                ReleaseResult result = inventory.release(drop.id(), reservation, true);
+                if (result == ReleaseResult.RELEASED) {
+                    orders.expire(reservation);
+                    released++;
+                } else if (result == ReleaseResult.MISSING) {
+                    orders.expire(reservation);
+                }
+            }
+        } catch (RuntimeException e) {
+            log.warn("Reaper skipped drop {}: {}", drop.slug(), e.getMessage());
+        }
+        return released;
+    }
+
+    /**
+     * Pass 2 (safety net): PENDING_PAYMENT orders whose hold ended over two minutes ago, in case Redis lost the
+     * expiry entry. orders.expire() is a conditional update (where status = 'PENDING_PAYMENT'), so it is safe to repeat.
+     */
+    private void releaseOverdueOrdersFromDatabase(Instant now) {
+        for (Order order : orders.overdue(now.minus(SAFETY_NET_GRACE), 200)) {
+            try {
+                ReleaseResult result = inventory.release(order.dropId(), order.reservationId(), true);
+                if (result == ReleaseResult.RELEASED || result == ReleaseResult.MISSING) {
+                    orders.expire(order.reservationId());
+                }
+            } catch (RuntimeException e) {
+                log.warn("Safety net skipped order {}: {}", order.id(), e.getMessage());
+            }
+        }
     }
 }

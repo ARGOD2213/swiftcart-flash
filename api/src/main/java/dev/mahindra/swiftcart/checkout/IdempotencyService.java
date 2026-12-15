@@ -40,28 +40,48 @@ public class IdempotencyService {
         }
     }
 
-    /** Empty: this request owns the key and should do the work. Present: replay this stored response. */
+    /**
+     * Empty: this request owns the key and should do the work. Present: replay this stored response.
+     *
+     * <p>How two requests with the same key are kept apart: the primary key (customer_id, key) means only ONE insert
+     * can succeed. The winner does the checkout; the loser reads the row and replays, or gets 409 while the winner
+     * is still running. No Java lock is needed, the database decides.
+     */
     public Optional<Stored> begin(UUID customer, String key, String requestHash) {
+        while (true) {
+            if (tryClaimKey(customer, key, requestHash)) {
+                return Optional.empty();
+            }
+            Optional<Row> existing = readKey(customer, key);
+            if (existing.isEmpty()) {
+                // the row was deleted between our insert attempt and the read (the owner released it): try again
+                continue;
+            }
+            return answerForExistingKey(existing.get(), customer, key, requestHash);
+        }
+    }
+
+    /** INSERT ... ON CONFLICT DO NOTHING: returns true only for the one request that created the row. */
+    private boolean tryClaimKey(UUID customer, String key, String requestHash) {
         int inserted = jdbc.sql("""
                 insert into idempotency_keys (customer_id, key, request_hash, status) values (?, ?, ?, 'IN_PROGRESS')
                 on conflict do nothing
                 """).params(customer, key, requestHash).update();
-        if (inserted == 1) {
-            return Optional.empty();
-        }
-        Row row = jdbc.sql("""
+        return inserted == 1;
+    }
+
+    private Optional<Row> readKey(UUID customer, String key) {
+        return jdbc.sql("""
                 select request_hash, status, response_status, response_body,
                        created_at < now() - make_interval(secs => ?) as abandoned
                 from idempotency_keys where customer_id = ? and key = ?
                 """).params(ABANDONED_AFTER.toSeconds(), customer, key)
-                .query((rs, i) -> new Row(rs.getString("request_hash"), rs.getString("status"),
+                .query((rs, rowNum) -> new Row(rs.getString("request_hash"), rs.getString("status"),
                         (Integer) rs.getObject("response_status"), rs.getString("response_body"), rs.getBoolean("abandoned")))
-                .optional()
-                .orElse(null);
-        if (row == null) {
-            // deleted between our insert attempt and the read (an abandoned request cleaned up): try once more
-            return begin(customer, key, requestHash);
-        }
+                .optional();
+    }
+
+    private Optional<Stored> answerForExistingKey(Row row, UUID customer, String key, String requestHash) {
         if (!row.requestHash().equals(requestHash)) {
             throw new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "idempotency_key_reused",
                     "This Idempotency-Key was already used for a different request; use a new key for a new checkout");
@@ -69,16 +89,23 @@ public class IdempotencyService {
         if ("COMPLETED".equals(row.status())) {
             return Optional.of(new Stored(row.responseStatus(), row.responseBody()));
         }
-        if (row.abandoned()) {
-            int taken = jdbc.sql("""
-                    update idempotency_keys set created_at = now()
-                    where customer_id = ? and key = ? and status = 'IN_PROGRESS' and created_at < now() - make_interval(secs => ?)
-                    """).params(customer, key, ABANDONED_AFTER.toSeconds()).update();
-            if (taken == 1) {
-                return Optional.empty();
-            }
+        // IN_PROGRESS. If the owner has been silent for too long (pod killed), one waiting request may take over.
+        if (row.abandoned() && takeOverAbandonedKey(customer, key)) {
+            return Optional.empty();
         }
         throw ApiException.conflict("request_in_progress", "This checkout is already being processed").retryAfter(1);
+    }
+
+    /**
+     * Conditional UPDATE (status still IN_PROGRESS and still old): if two requests try to take over at the same
+     * time, the row lock makes them run one after the other and only the first sees "1 row updated".
+     */
+    private boolean takeOverAbandonedKey(UUID customer, String key) {
+        int taken = jdbc.sql("""
+                update idempotency_keys set created_at = now()
+                where customer_id = ? and key = ? and status = 'IN_PROGRESS' and created_at < now() - make_interval(secs => ?)
+                """).params(customer, key, ABANDONED_AFTER.toSeconds()).update();
+        return taken == 1;
     }
 
     /** A finished response for exactly this request, if there is one. */
@@ -87,7 +114,7 @@ public class IdempotencyService {
                 select response_status, response_body from idempotency_keys
                 where customer_id = ? and key = ? and request_hash = ? and status = 'COMPLETED'
                 """).params(customer, key, requestHash)
-                .query((rs, i) -> new Stored(rs.getInt("response_status"), rs.getString("response_body")))
+                .query((rs, rowNum) -> new Stored(rs.getInt("response_status"), rs.getString("response_body")))
                 .optional();
     }
 

@@ -1,5 +1,6 @@
 package dev.mahindra.swiftcart.order;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -64,7 +65,11 @@ class OrderController {
 
     @GetMapping
     List<OrderView> mine(JwtAuthenticationToken auth) {
-        return orders.forCustomer(CurrentCustomer.id(auth), 50).stream().map(o -> view(o, false)).toList();
+        List<OrderView> views = new ArrayList<>();
+        for (Order order : orders.forCustomer(CurrentCustomer.id(auth), 50)) {
+            views.add(view(order, false));
+        }
+        return views;
     }
 
     @GetMapping("/{id}")
@@ -75,13 +80,13 @@ class OrderController {
     /** Creates the gateway payment if checkout couldn't (gateway was down). Safe to call repeatedly. */
     @PostMapping("/{id}/payment-session")
     OrderView paymentSession(@PathVariable UUID id, JwtAuthenticationToken auth) {
-        Order o = owned(id, auth);
-        if (o.status() != Order.Status.PENDING_PAYMENT) {
-            throw ApiException.conflict("order_not_payable", "This order is " + o.status().name().toLowerCase())
-                    .with("status", o.status().name());
+        Order order = owned(id, auth);
+        if (order.status() != Order.Status.PENDING_PAYMENT) {
+            throw ApiException.conflict("order_not_payable", "This order is " + order.status().name().toLowerCase())
+                    .with("status", order.status().name());
         }
-        Drop drop = drops.byId(o.dropId());
-        Optional<PaymentGateway.Session> session = sessions.ensure(o, drop);
+        Drop drop = drops.byId(order.dropId());
+        Optional<PaymentGateway.Session> session = sessions.ensure(order, drop);
         if (session.isEmpty()) {
             throw ApiException.unavailable("payment_unavailable", "The payment provider is not responding; your items stay reserved");
         }
@@ -91,19 +96,22 @@ class OrderController {
     /** Gives the units back. Idempotent; a paid order can't be cancelled here. */
     @PostMapping("/{id}/cancel")
     OrderView cancel(@PathVariable UUID id, JwtAuthenticationToken auth) {
-        Order o = owned(id, auth);
-        if (o.status().paid()) {
+        Order order = owned(id, auth);
+        if (order.status().paid()) {
             throw ApiException.conflict("already_paid", "This order is paid; contact support to cancel it");
         }
-        if (o.status() == Order.Status.PENDING_PAYMENT) {
-            InventoryService.ReleaseResult r = inventory.release(o.dropId(), o.reservationId(), false);
-            if (r == InventoryService.ReleaseResult.NOT_READY) {
+        if (order.status() == Order.Status.PENDING_PAYMENT) {
+            // Redis first: release.lua refuses to release a reservation a payment has already confirmed, so
+            // "cancel" and "payment arrives" can't both win.
+            InventoryService.ReleaseResult released = inventory.release(order.dropId(), order.reservationId(), false);
+            if (released == InventoryService.ReleaseResult.NOT_READY) {
                 throw ApiException.unavailable("inventory_unavailable", "Try again in a moment");
             }
-            if (r == InventoryService.ReleaseResult.CONFIRMED) {
+            if (released == InventoryService.ReleaseResult.CONFIRMED) {
                 // a payment confirmed it a moment ago
                 throw ApiException.conflict("already_paid", "This order was just paid");
             }
+            // conditional update (where status = 'PENDING_PAYMENT'): a second cancel changes nothing
             orders.cancel(id);
         }
         return view(orders.find(id).orElseThrow(), false);
@@ -116,12 +124,12 @@ class OrderController {
      */
     @PostMapping("/{id}/confirm")
     ResponseEntity<OrderView> confirm(@PathVariable UUID id, @Valid @RequestBody Confirm body, JwtAuthenticationToken auth) {
-        Order o = owned(id, auth);
-        if (o.gatewayOrderId() == null) {
+        Order order = owned(id, auth);
+        if (order.gatewayOrderId() == null) {
             throw ApiException.conflict("no_payment", "This order has no payment to confirm");
         }
-        PaymentGateway gateway = gateways.get(o.gateway());
-        if (!gateway.verifyClientCallback(o.gatewayOrderId(), body.paymentId(), body.signature())) {
+        PaymentGateway gateway = gateways.get(order.gateway());
+        if (!gateway.verifyClientCallback(order.gatewayOrderId(), body.paymentId(), body.signature())) {
             throw ApiException.badRequest("invalid_signature", "The payment signature doesn't match this order");
         }
         Optional<GatewayPayment> payment;
@@ -129,12 +137,13 @@ class OrderController {
             payment = gateway.fetchPayment(body.paymentId());
         } catch (PaymentGateway.GatewayUnavailableException e) {
             log.warn("Gateway unreachable while confirming order {}; waiting for the webhook", id);
-            return ResponseEntity.status(HttpStatus.ACCEPTED).body(view(o, true));
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(view(order, true));
         }
         if (payment.isEmpty()) {
-            return ResponseEntity.status(HttpStatus.ACCEPTED).body(view(o, true));
+            return ResponseEntity.status(HttpStatus.ACCEPTED).body(view(order, true));
         }
-        PaymentService.Outcome outcome = tx.execute(s -> paymentService.apply(payment.get()));
+        // same code path as the webhook and the reconciler, so the rules (lock row, confirm in Redis...) are shared
+        PaymentService.Outcome outcome = tx.execute(status -> paymentService.apply(payment.get()));
         if (outcome == PaymentService.Outcome.CAPTURE_NEEDED) {
             webhooks.capture(gateway, payment.get());
         }
@@ -144,18 +153,22 @@ class OrderController {
     private Order owned(UUID id, JwtAuthenticationToken auth) {
         UUID customer = CurrentCustomer.id(auth);
         // someone else's order looks exactly like a missing one
-        return orders.find(id).filter(o -> o.customerId().equals(customer))
-                .orElseThrow(() -> ApiException.notFound("order_not_found", "No such order"));
+        // (404, not 403, so order ids can't be probed)
+        Optional<Order> order = orders.find(id);
+        if (order.isEmpty() || !order.get().customerId().equals(customer)) {
+            throw ApiException.notFound("order_not_found", "No such order");
+        }
+        return order.get();
     }
 
-    private OrderView view(Order o, boolean withSession) {
-        Drop drop = drops.byId(o.dropId());
+    private OrderView view(Order order, boolean withSession) {
+        Drop drop = drops.byId(order.dropId());
         PaymentGateway.Session session = null;
-        if (withSession && o.status() == Order.Status.PENDING_PAYMENT && o.gatewayOrderId() != null) {
-            PaymentGateway g = gateways.get(o.gateway());
-            session = new PaymentGateway.Session(g.name(), o.gatewayOrderId(), g.publicKey(), o.checkoutUrl());
+        if (withSession && order.status() == Order.Status.PENDING_PAYMENT && order.gatewayOrderId() != null) {
+            PaymentGateway gateway = gateways.get(order.gateway());
+            session = new PaymentGateway.Session(gateway.name(), order.gatewayOrderId(), gateway.publicKey(), order.checkoutUrl());
         }
-        return OrderView.of(o, drop, session, null, payments.forOrder(o.id()));
+        return OrderView.of(order, drop, session, null, payments.forOrder(order.id()));
     }
 
     record Confirm(@NotBlank @Size(max = 100) String paymentId, @NotBlank @Size(max = 200) String signature) {

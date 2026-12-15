@@ -1,6 +1,7 @@
 package dev.mahindra.swiftcart.drop;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -51,27 +52,30 @@ class AdminDropController {
 
     @PostMapping
     ResponseEntity<Map<String, Object>> create(@Valid @RequestBody CreateDrop body) {
-        Drop d = admin.create(new DropAdminService.NewDrop(body.slug(), body.name(), body.description(), body.imageUrl(),
-                body.queueOpensAt(), body.opensAt(), body.closesAt(), body.perCustomerLimit(), body.admitPerSecond(),
-                body.reservationTtlSeconds(), body.expectedPeakRps(),
-                body.skus().stream().map(s -> new DropAdminService.NewSku(s.code(), s.name(), s.priceMinor(), s.currency(),
-                        s.initialStock())).toList()));
-        return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("id", d.id(), "slug", d.slug(), "status", d.status()));
+        List<DropAdminService.NewSku> skus = new ArrayList<>();
+        for (CreateSku sku : body.skus()) {
+            skus.add(new DropAdminService.NewSku(sku.code(), sku.name(), sku.priceMinor(), sku.currency(), sku.initialStock()));
+        }
+        DropAdminService.NewDrop newDrop = new DropAdminService.NewDrop(body.slug(), body.name(), body.description(),
+                body.imageUrl(), body.queueOpensAt(), body.opensAt(), body.closesAt(), body.perCustomerLimit(),
+                body.admitPerSecond(), body.reservationTtlSeconds(), body.expectedPeakRps(), skus);
+        Drop drop = admin.create(newDrop);
+        return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("id", drop.id(), "slug", drop.slug(), "status", drop.status()));
     }
 
     @PostMapping("/{id}/arm")
     Map<String, Object> arm(@PathVariable UUID id) {
-        Drop d = admin.arm(id);
-        return Map.of("id", d.id(), "slug", d.slug(), "status", d.status());
+        Drop drop = admin.arm(id);
+        return Map.of("id", drop.id(), "slug", drop.slug(), "status", drop.status());
     }
 
     @PostMapping("/{id}/rebuild-inventory")
     InventoryRebuilder.Result rebuild(@PathVariable UUID id) {
-        Drop d = find(id);
-        if (!d.armed()) {
+        Drop drop = find(id);
+        if (!drop.armed()) {
             throw ApiException.conflict("drop_not_armed", "Only an armed drop has inventory to rebuild");
         }
-        return rebuilder.rebuild(d);
+        return rebuilder.rebuild(drop);
     }
 
     @GetMapping("/{id}/queue")
@@ -81,16 +85,16 @@ class AdminDropController {
 
     @PostMapping("/{id}/admissions/pause")
     WaitingRoomService.QueueStats pause(@PathVariable UUID id) {
-        Drop d = find(id);
-        room.pause(d);
-        return room.stats(d);
+        Drop drop = find(id);
+        room.pause(drop);
+        return room.stats(drop);
     }
 
     @PostMapping("/{id}/admissions/resume")
     WaitingRoomService.QueueStats resume(@PathVariable UUID id) {
-        Drop d = find(id);
-        room.resume(d);
-        return room.stats(d);
+        Drop drop = find(id);
+        room.resume(drop);
+        return room.stats(drop);
     }
 
     @GetMapping("/{id}/audit")
@@ -99,9 +103,10 @@ class AdminDropController {
     }
 
     private Drop find(UUID id) {
-        Drop d = drops.findById(id).orElseThrow(() -> ApiException.notFound("drop_not_found", "No such drop"));
-        catalog.evict(d);
-        return d;
+        Drop drop = drops.findById(id).orElseThrow(() -> ApiException.notFound("drop_not_found", "No such drop"));
+        // admin calls always want fresh data, so drop the 5-second cached copy
+        catalog.evict(drop);
+        return drop;
     }
 
     record CreateDrop(

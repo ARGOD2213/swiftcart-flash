@@ -64,35 +64,40 @@ public class OutboxRelay {
         List<OutboxRepository.Pending> due = outbox.due(50);
         Set<String> blockedGroups = new HashSet<>();
         int sent = 0;
-        for (OutboxRepository.Pending e : due) {
-            if (blockedGroups.contains(e.groupKey())) {
+        for (OutboxRepository.Pending event : due) {
+            // keep per-order ordering: once one event of an order fails, its later events wait for the next round
+            if (blockedGroups.contains(event.groupKey())) {
                 continue;
             }
             try {
-                sqs.sendMessage(m -> m.queueUrl(queueUrl)
-                        .messageGroupId(e.groupKey())
-                        .messageDeduplicationId(e.eventId().toString())
-                        .messageAttributes(Map.of("type", MessageAttributeValue.builder().dataType("String").stringValue(e.type()).build()))
-                        .messageBody(envelope(e)));
-                outbox.published(e.id());
+                MessageAttributeValue typeAttribute = MessageAttributeValue.builder()
+                        .dataType("String").stringValue(event.type()).build();
+                sqs.sendMessage(message -> message.queueUrl(queueUrl)
+                        .messageGroupId(event.groupKey())
+                        .messageDeduplicationId(event.eventId().toString())
+                        .messageAttributes(Map.of("type", typeAttribute))
+                        .messageBody(envelope(event)));
+                // if we crash right here (sent but not marked), the next round sends it again with the same
+                // deduplication id; SQS drops the copy and the consumer's processed_messages table would too
+                outbox.published(event.id());
                 sent++;
-            } catch (RuntimeException ex) {
-                blockedGroups.add(e.groupKey());
-                outbox.failed(e.id(), e.attempts(), ex.getMessage());
-                log.warn("Could not publish event {} ({}): {}", e.eventId(), e.type(), ex.getMessage());
+            } catch (RuntimeException sendFailed) {
+                blockedGroups.add(event.groupKey());
+                outbox.failed(event.id(), event.attempts(), sendFailed.getMessage());
+                log.warn("Could not publish event {} ({}): {}", event.eventId(), event.type(), sendFailed.getMessage());
             }
         }
         return sent;
     }
 
-    private String envelope(OutboxRepository.Pending e) {
+    private String envelope(OutboxRepository.Pending event) {
         try {
             return json.writeValueAsString(Map.of(
-                    "eventId", e.eventId().toString(),
-                    "type", e.type(),
-                    "payload", json.readTree(e.payload())));
-        } catch (JsonProcessingException ex) {
-            throw new IllegalStateException(ex);
+                    "eventId", event.eventId().toString(),
+                    "type", event.type(),
+                    "payload", json.readTree(event.payload())));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(e);
         }
     }
 }

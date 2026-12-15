@@ -70,33 +70,36 @@ public class PaymentReconciler {
         List<Order> batch = locks.asLeader("reconciler", () -> {
             List<Order> due = orders.toReconcile(now.minus(config.staleAfter()), now.minus(config.lateWindow()),
                     now.minus(RECHECK_AFTER), 50);
-            due.forEach(o -> orders.reconciled(o.id()));
+            for (Order order : due) {
+                orders.reconciled(order.id());
+            }
             return due;
         }, List.of());
         int applied = 0;
-        for (Order o : batch) {
+        for (Order order : batch) {
             PaymentGateway gateway;
             try {
-                gateway = gateways.get(o.gateway());
+                gateway = gateways.get(order.gateway());
             } catch (RuntimeException e) {
-                continue;
+                continue; // the gateway this order used is no longer configured
             }
             try {
-                for (GatewayPayment p : gateway.paymentsFor(o.gatewayOrderId())) {
-                    PaymentService.Outcome outcome = tx.execute(s -> payments.apply(p));
+                for (GatewayPayment payment : gateway.paymentsFor(order.gatewayOrderId())) {
+                    // same PaymentService.apply() as the webhook, so applying news twice is harmless (ALREADY_PAID)
+                    PaymentService.Outcome outcome = tx.execute(status -> payments.apply(payment));
                     if (outcome == PaymentService.Outcome.CAPTURE_NEEDED) {
-                        webhooks.capture(gateway, p);
+                        webhooks.capture(gateway, payment);
                     }
                     if (outcome != PaymentService.Outcome.ALREADY_PAID && outcome != PaymentService.Outcome.IGNORED) {
                         applied++;
-                        log.info("Reconciled order {} from {}: payment {} {} -> {}", o.id(), gateway.name(), p.paymentId(),
-                                p.status(), outcome);
+                        log.info("Reconciled order {} from {}: payment {} {} -> {}", order.id(), gateway.name(),
+                                payment.paymentId(), payment.status(), outcome);
                     }
                 }
             } catch (PaymentGateway.GatewayUnavailableException e) {
-                log.warn("Gateway unavailable while reconciling order {}: {}", o.id(), e.getMessage());
+                log.warn("Gateway unavailable while reconciling order {}: {}", order.id(), e.getMessage());
             } catch (RuntimeException e) {
-                log.warn("Could not reconcile order {}: {}", o.id(), e.getMessage());
+                log.warn("Could not reconcile order {}: {}", order.id(), e.getMessage());
             }
         }
         return applied;

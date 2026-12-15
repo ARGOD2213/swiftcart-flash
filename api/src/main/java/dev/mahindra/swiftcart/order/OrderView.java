@@ -1,7 +1,9 @@
 package dev.mahindra.swiftcart.order;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import dev.mahindra.swiftcart.drop.Drop;
@@ -13,16 +15,31 @@ public record OrderView(UUID id, String status, String drop, String sku, String 
         long unitPriceMinor, long amountMinor, String currency, Instant reservedUntil, Instant createdAt, Instant paidAt,
         String lastPaymentError, Payment payment, String paymentError, List<PaymentLine> payments) {
 
-    public static OrderView of(Order o, Drop drop, PaymentGateway.Session session, String paymentError,
-            List<PaymentRepository.StoredPayment> stored) {
-        Drop.Sku sku = drop.skus().stream().filter(s -> s.id().equals(o.skuId())).findFirst().orElse(null);
-        Payment payment = session == null || o.status() != Order.Status.PENDING_PAYMENT ? null
-                : new Payment(session.gateway(), session.gatewayOrderId(), session.publicKey(), session.checkoutUrl(),
-                        o.amountMinor(), o.currency());
-        return new OrderView(o.id(), o.status().name(), drop.slug(), sku == null ? null : sku.code(),
-                sku == null ? null : sku.name(), o.quantity(), o.unitPriceMinor(), o.amountMinor(), o.currency(),
-                o.reservedUntil(), o.createdAt(), o.paidAt(), o.lastPaymentError(), payment, paymentError,
-                stored.stream().map(p -> new PaymentLine(p.paymentId(), p.status(), p.amountMinor(), p.refundReason())).toList());
+    public static OrderView of(Order order, Drop drop, PaymentGateway.Session session, String paymentError,
+            List<PaymentRepository.StoredPayment> storedPayments) {
+        String skuCode = null;
+        String skuName = null;
+        Optional<Drop.Sku> sku = drop.skuById(order.skuId());
+        if (sku.isPresent()) {
+            skuCode = sku.get().code();
+            skuName = sku.get().name();
+        }
+
+        // "how to pay" is only shown while the order can still be paid
+        Payment payment = null;
+        if (session != null && order.status() == Order.Status.PENDING_PAYMENT) {
+            payment = new Payment(session.gateway(), session.gatewayOrderId(), session.publicKey(), session.checkoutUrl(),
+                    order.amountMinor(), order.currency());
+        }
+
+        List<PaymentLine> paymentLines = new ArrayList<>();
+        for (PaymentRepository.StoredPayment stored : storedPayments) {
+            paymentLines.add(new PaymentLine(stored.paymentId(), stored.status(), stored.amountMinor(), stored.refundReason()));
+        }
+
+        return new OrderView(order.id(), order.status().name(), drop.slug(), skuCode, skuName, order.quantity(),
+                order.unitPriceMinor(), order.amountMinor(), order.currency(), order.reservedUntil(), order.createdAt(),
+                order.paidAt(), order.lastPaymentError(), payment, paymentError, paymentLines);
     }
 
     public record Payment(String gateway, String gatewayOrderId, String keyId, String checkoutUrl, long amountMinor,

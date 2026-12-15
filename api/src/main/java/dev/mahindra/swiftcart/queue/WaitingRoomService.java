@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DataAccessException;
@@ -55,9 +56,12 @@ public class WaitingRoomService {
         if (inventory.stock(drop.id()).soldOut()) {
             throw ApiException.conflict("sold_out", "Everything in this drop has sold");
         }
-        List<Object> r = redis(() -> redis.execute(JOIN, List.of(Keys.queueTickets(drop.id()), Keys.queueSeq(drop.id())),
-                customer.toString(), String.valueOf(drop.closesAt().toEpochMilli() + 86_400_000L)));
-        return status(drop, customer, ((Number) r.get(0)).longValue());
+        // join.lua: one ticket per customer (HGET first, INCR only if new), so rejoining never moves you back
+        List<String> keys = List.of(Keys.queueTickets(drop.id()), Keys.queueSeq(drop.id()));
+        String keepUntilMillis = String.valueOf(drop.closesAt().toEpochMilli() + 86_400_000L);
+        List<Object> reply = redis(() -> redis.execute(JOIN, keys, customer.toString(), keepUntilMillis));
+        long ticket = ((Number) reply.get(0)).longValue();
+        return status(drop, customer, ticket);
     }
 
     /** Where the customer stands. Polled by the storefront; the response says how soon to poll again. */
@@ -96,11 +100,11 @@ public class WaitingRoomService {
     /** Admit the next batch. Called once a second by the leader. Returns how many were admitted. */
     @SuppressWarnings("unchecked")
     public long admitNext(Drop drop) {
-        List<Object> r = redis(() -> redis.execute(ADMIT,
-                List.of(Keys.meta(drop.id()), Keys.stock(drop.id()), Keys.queueSeq(drop.id()),
-                        Keys.queueAdmitted(drop.id()), Keys.queuePaused(drop.id())),
-                String.valueOf(drop.admitPerSecond())));
-        return ((Number) r.get(1)).longValue();
+        List<String> keys = List.of(Keys.meta(drop.id()), Keys.stock(drop.id()), Keys.queueSeq(drop.id()),
+                Keys.queueAdmitted(drop.id()), Keys.queuePaused(drop.id()));
+        List<Object> reply = redis(() -> redis.execute(ADMIT, keys, String.valueOf(drop.admitPerSecond())));
+        long admittedNow = ((Number) reply.get(1)).longValue();
+        return admittedNow;
     }
 
     public void pause(Drop drop) {
@@ -131,13 +135,17 @@ public class WaitingRoomService {
         }
     }
 
-    private static long longValue(String s) {
-        return s == null ? 0 : Long.parseLong(s);
+    private static long longValue(String value) {
+        if (value == null) {
+            return 0;
+        }
+        return Long.parseLong(value);
     }
 
-    private static <T> T redis(java.util.function.Supplier<T> op) {
+    /** Redis down -> 503 queue_unavailable (the storefront retries); the line itself is not lost. */
+    private static <T> T redis(Supplier<T> operation) {
         try {
-            return op.get();
+            return operation.get();
         } catch (DataAccessException e) {
             throw ApiException.unavailable("queue_unavailable", "The waiting room is briefly unavailable; retry in a moment");
         }
