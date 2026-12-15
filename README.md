@@ -39,7 +39,7 @@ and thousands of shoppers press "Buy" in the same second. The backend must:
 | Payments | Razorpay, Stripe, a local simulator | behind one `PaymentGateway` interface |
 | Storefront | Next.js 16 (in `web/`) | pages cached by CloudFront, personal calls proxied to the API |
 | Infra | Docker Compose (local), EKS + KEDA + Argo CD + Terraform (AWS), CloudFront + WAF | see section 9 |
-| Tests | JUnit 5, Mockito, AssertJ, Testcontainers (Postgres, Redis, LocalStack), WireMock, k6 | 61 unit + 77 integration tests |
+| Tests | JUnit 5, Mockito, AssertJ, Testcontainers (Postgres, Redis, LocalStack), WireMock, k6 | 63 unit + 79 integration tests |
 
 ---
 
@@ -866,6 +866,8 @@ JaCoCo merges unit and integration coverage into `api/target/site/jacoco-merged/
 | Auth: 401 vs 403, lockout, timing | `AuthIT` (7), `TokenSecurityTest` (10) |
 | DB down → 503 not 500 | `ApiExceptionHandlerTest` |
 | Admin, audit, pre-scaling | `AdminAndScalingIT` (4) |
+| Production wiring: API pod (default profile, real Razorpay/Stripe gateways, job timers on) and worker pod (`worker` profile) both start | `ProductionWiringIT` (2) |
+| A worker started without `FULFILMENT_QUEUE_URL` fails at startup instead of polling nothing | `FulfilmentWorkerTest` |
 
 CI (`.github/workflows/ci.yml`) also boots the whole stack with Docker Compose, runs `demo.sh`,
 `storefront-smoke.sh` and the k6 load test (1,500 shoppers after 300 pairs), then audits the drop: every run sells

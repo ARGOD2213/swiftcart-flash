@@ -48,6 +48,12 @@ public class FulfilmentWorker implements SmartLifecycle {
         this.json = json;
         this.queueUrl = props.aws().fulfilmentQueueUrl();
         this.maxReceives = props.worker().maxReceives();
+        // The queue URL is the one setting a worker cannot run without. Without this check a worker started with
+        // FULFILMENT_QUEUE_URL unset kept running, logged a polling error every round and never fulfilled an order.
+        if (queueUrl == null || queueUrl.isBlank()) {
+            throw new IllegalStateException(
+                    "swiftcart.aws.fulfilment-queue-url (FULFILMENT_QUEUE_URL) must be set when the fulfilment worker is enabled");
+        }
     }
 
     @Override
