@@ -58,7 +58,8 @@ race for free.
 
 **What if the pod dies after reserving but before writing the order?**
 The key stays `IN_PROGRESS`; a retry gets `409` until it is 60 s old, then takes it over. The retry derives the same
-reservation id and finds the existing hold. If nobody retries, the hold expires and the reaper returns the units.
+reservation id and finds the existing hold (`IdempotencyIT` replays exactly this). If nobody retries, the hold expires
+and the reaper returns the units.
 
 **What if the order insert fails after the units were taken?**
 `CheckoutService` releases the hold immediately and answers `503 order_unavailable` (retryable). If the release
