@@ -5,6 +5,8 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.TransientDataAccessException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
@@ -32,6 +34,20 @@ public class ApiExceptionHandler {
             response.header(HttpHeaders.RETRY_AFTER, String.valueOf(e.retryAfterSeconds()));
         }
         return response.body(problem(e.status(), e.code(), e.getMessage(), e.extras()));
+    }
+
+    /**
+     * Postgres (or Redis) unreachable, pool exhausted, query timed out: a temporary problem, so the client gets
+     * 503 + Retry-After and may retry. Other database errors (constraint violations and bugs) are not caught here
+     * on purpose: they stay 500, because retrying them would not help.
+     */
+    @ExceptionHandler({DataAccessResourceFailureException.class, TransientDataAccessException.class})
+    ResponseEntity<ProblemDetail> storeUnavailable(RuntimeException e) {
+        log.warn("Data store unavailable: {}", e.getMessage());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header(HttpHeaders.RETRY_AFTER, "2")
+                .body(problem(HttpStatus.SERVICE_UNAVAILABLE, "store_unavailable",
+                        "A data store is briefly unavailable; retry in a moment", Map.of()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
