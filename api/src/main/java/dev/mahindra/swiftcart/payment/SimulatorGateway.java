@@ -58,7 +58,16 @@ public class SimulatorGateway implements PaymentGateway {
 
     @Override
     public Optional<GatewayPayment> fetchPayment(String paymentId) {
-        return payments.values().stream().flatMap(List::stream).filter(p -> p.paymentId().equals(paymentId)).reduce((a, b) -> b);
+        // the most recent attempt with this id wins, like a real gateway's latest state
+        GatewayPayment latest = null;
+        for (List<GatewayPayment> attempts : payments.values()) {
+            for (GatewayPayment attempt : attempts) {
+                if (attempt.paymentId().equals(paymentId)) {
+                    latest = attempt;
+                }
+            }
+        }
+        return Optional.ofNullable(latest);
     }
 
     @Override

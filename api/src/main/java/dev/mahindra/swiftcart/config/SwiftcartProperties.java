@@ -32,8 +32,16 @@ public record SwiftcartProperties(Security security, Payments payments, Aws aws,
             List<String> adminEmails, int loginMaxFailures, Duration loginLockout) {
 
         public boolean isAdminEmail(String email) {
-            return adminEmails != null && adminEmails.stream()
-                    .anyMatch(a -> a.trim().toLowerCase(Locale.ROOT).equals(email.trim().toLowerCase(Locale.ROOT)));
+            if (adminEmails == null) {
+                return false;
+            }
+            String wanted = email.trim().toLowerCase(Locale.ROOT);
+            for (String adminEmail : adminEmails) {
+                if (adminEmail.trim().toLowerCase(Locale.ROOT).equals(wanted)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
