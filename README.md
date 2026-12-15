@@ -325,7 +325,8 @@ POST /api/auth/login
 **Flow:** `AuthController.login()` → `LoginThrottle.lockedForSeconds()` (Redis) → `CustomerRepository.findByEmail()`
 → bcrypt check → `LoginThrottle.failed()` / `succeeded()` → `TokenService.issue()`
 
-1. If the email already has 5 failures in the last 15 minutes → 429 with `Retry-After`.
+1. If the email already has 5 failures → 429 with `Retry-After` (the seconds left on the counter). The counter's
+   15-minute expiry is set at the **first** failure, so it is a fixed window, not a sliding one.
 2. Look up the customer. **Always** run bcrypt, against `DUMMY_HASH` if the email doesn't exist, so the response time
    doesn't reveal which emails have accounts.
 3. Wrong password or unknown email → same 401 message, failure counter `INCR`ed (expires after 15 min).
@@ -456,7 +457,7 @@ less (`CheckoutIT.theServerPricesTheOrderWhateverTheClientSends`).
    `insert into idempotency_keys (...) values (..., 'IN_PROGRESS') on conflict do nothing`.
    - 1 row inserted → we own the key, continue.
    - 0 rows → someone used it already: same body + COMPLETED → replay the stored response with header
-     `Idempotent-Replayed: true`; different body → 422; still IN_PROGRESS → 409 `request_in_progress` +
+     `Idempotent-Replayed: true` (a stored error comes back as `application/problem+json`, like the first time); different body → 422; still IN_PROGRESS → 409 `request_in_progress` +
      `Retry-After: 1`; IN_PROGRESS for over 60 s (the owner pod died) → take it over with a conditional UPDATE.
 5. **Validate against the drop** (`CheckoutService.findSku`, `checkQuantityWithinLimit`, `normalizePhone`,
    `totalAmount`): known SKU, quantity within the limit, a real Indian mobile (normalised to `+91…` by `Phones`),
