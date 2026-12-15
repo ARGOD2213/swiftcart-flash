@@ -1,7 +1,8 @@
 # SwiftCart Flash · interview notes
 
 Short answers to the "why" and "what if" questions this project gets, each tied to the code and the test that
-proves it. Class names are under `api/src/main/java/dev/mahindra/swiftcart`.
+proves it. Class names are under `api/src/main/java/dev/mahindra/swiftcart`. The README is the long version: section 5
+walks through every endpoint (controller → service → repository) and section 6 lists every concurrency tool used.
 
 ## Concurrency
 
@@ -37,6 +38,22 @@ Both are scripts, so one runs first. If `confirm.lua` wins, the hold becomes `C`
 `release.lua` then answers `CONFIRMED` and returns nothing. If the reaper wins, the hold is deleted and the units
 go back; the payment then finds `MISSING`, and `PaymentService.apply` takes the units again if any are left or
 refunds. Never both. Proof: `InventoryConcurrencyIT.aLatePaymentAndTheReaperRacingForTheSameExpiredHoldNeverBothWin`.
+
+**Which kinds of locking does the project use, and where?**
+- Atomic Lua scripts in Redis (no lock at all): stock, limits, holds, waiting-room tickets.
+- Optimistic concurrency in SQL: every status change is `update ... where status = '<expected>'`
+  (`OrderRepository`, `DropRepository.transition`, `PaymentRepository.markRefundPending`). The status is the version;
+  the loser updates 0 rows.
+- Pessimistic row lock: `select ... for update` on the order row (`OrderRepository.lock`) while a payment is applied
+  or a gateway order is created, so two events for one order take turns.
+- Unique constraints + `on conflict do nothing`: idempotency keys, `orders.reservation_id`, processed webhooks and
+  messages, one invoice and one email kind per order.
+- Postgres advisory locks: one leader per background job round, one rebuild per drop (`Locks`).
+
+**Is checkout one big transaction?**
+No. Redis and Postgres can't share a transaction, so each step is made safe to repeat instead: the key claim is
+an insert, the hold id is derived from (customer, key), the order insert is `on conflict do nothing`, and every
+failure path cleans up (order insert fails → units released; pod dies → hold expires, key taken over after 60 s).
 
 ## Idempotency
 
@@ -86,7 +103,13 @@ If units are still there, the late payment does get them.
 
 **Redis goes down mid-drop.**
 Checkout answers `503 inventory_unavailable` with `Retry-After`; nothing guesses stock from elsewhere. Webhooks that
-arrive meanwhile fail their transaction and are retried by the gateway.
+arrive meanwhile fail their transaction and are retried by the gateway. The stock widget on the drop page shows
+"unknown" instead of failing. Login keeps working without the lockout (`LoginThrottle` fails open).
+
+**Postgres goes down.**
+The pool gives up after 3 s and `ApiExceptionHandler.storeUnavailable` answers `503 store_unavailable` +
+`Retry-After` (not a 500), so clients and gateways retry. Checkout claims its idempotency key in Postgres **before**
+touching Redis, so a database outage never strands units (`ApiExceptionHandlerTest`).
 
 **Redis comes back empty (failover to a replica that missed writes).**
 `InventoryRebuilder` marks the drop `REBUILDING`, recomputes stock, holds and per-customer/per-phone counts from the
