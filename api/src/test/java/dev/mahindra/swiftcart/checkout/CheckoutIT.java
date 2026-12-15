@@ -167,6 +167,8 @@ class CheckoutIT extends IntegrationTest {
         MvcResult again = checkout(late, d, key, body);
         assertThat(again.getResponse().getStatus()).isEqualTo(409);
         assertThat(again.getResponse().getHeader("Idempotent-Replayed")).isEqualTo("true");
+        assertThat(again.getResponse().getContentType()).startsWith("application/problem+json");
+        assertThat(problemCode(again)).isEqualTo("sold_out");
     }
 
     @Test

@@ -105,7 +105,12 @@ class CheckoutController {
     }
 
     private static ResponseEntity<String> replay(IdempotencyService.Stored stored) {
-        return ResponseEntity.status(stored.status()).contentType(MediaType.APPLICATION_JSON)
+        // a stored error (sold out, limit reached...) is replayed as problem+json, exactly like the first answer
+        MediaType contentType = MediaType.APPLICATION_JSON;
+        if (stored.status() >= 400) {
+            contentType = MediaType.APPLICATION_PROBLEM_JSON;
+        }
+        return ResponseEntity.status(stored.status()).contentType(contentType)
                 .header("Idempotent-Replayed", "true").body(stored.body());
     }
 
