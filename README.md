@@ -17,13 +17,13 @@ Each row is code in this repo plus tests that run on every push.
 
 | Guarantee | How | Proven by |
 |---|---|---|
-| **Never oversells** | During a drop, stock lives in Redis and changes only inside Lua scripts, so the stock check and the decrement can't be split. All of a drop's keys share a `{dropId}` hash tag (Redis Cluster-safe), and ElastiCache runs `noeviction` so stock counters are never evicted ([ADR 0001](docs/adr/0001-stock-in-redis-during-a-drop.md)) | `InventoryIT` (11): 300 buyers race for 50 units and exactly 50 sell; the k6 audit in CI |
+| **Never oversells** | During a drop, stock lives in Redis and changes only inside Lua scripts, so the stock check and the decrement can't be split. All of a drop's keys share a `{dropId}` hash tag (Redis Cluster-safe), and ElastiCache runs `noeviction` so stock counters are never evicted ([ADR 0001](docs/adr/0001-stock-in-redis-during-a-drop.md)) | `InventoryIT` (11): 300 buyers race for 50 units and exactly 50 sell. `InventoryConcurrencyIT` (4): a mixed race of reserve, cancel and pay never shows stock below zero and keeps available + held + paid = initial. `CheckoutRaceIT`: 60 shoppers through the HTTP API for 20 units sell exactly 20 and the audit passes; the k6 audit in CI |
 | **The per-customer limit can't be dodged** | The limit is counted in the same script, across orders and sizes. Phone numbers are normalised (`+91`, spaces, a leading `0`) and limited too, so a second account with the same phone shares the limit | `InventoryIT`, `CheckoutIT`, `PhonesTest` (15 cases), `demo.sh` |
 | **A fair line nobody can skip** | Each drop has a waiting room with one ticket per account. A single leader (Postgres advisory lock) admits shoppers at a set rate, never before opening. Checkout requires a signed entry token, so calling the API directly doesn't help ([ADR 0003](docs/adr/0003-waiting-room-and-recovery.md)) | `WaitingRoomIT` (7), `demo.sh`, `storefront-smoke.sh` |
-| **Double-clicks and retries create one order** | `Idempotency-Key`: a retry gets the stored response; the same key with a different body is `422`; the same key while the first request is still running is `409` + `Retry-After`; a request that died mid-flight is taken over after 60 s. The hold id is derived from (customer, key) | `CheckoutIT.aDoubleClickFiringTenRequestsAtOnceCreatesOneOrder` and 14 more; `demo.sh`, `storefront-smoke.sh` |
+| **Double-clicks and retries create one order** | `Idempotency-Key`: a retry gets the stored response; the same key with a different body is `422`; the same key while the first request is still running is `409` + `Retry-After`; a request that died mid-flight is taken over after 60 s. The hold id is derived from (customer, key) | `CheckoutIT.aDoubleClickFiringTenRequestsAtOnceCreatesOneOrder` and 14 more; one hold id fired from 25 threads takes units once (`InventoryConcurrencyIT`); `CheckoutServiceTest` (17); `demo.sh`, `storefront-smoke.sh` |
 | **Every buyer is charged exactly once** | Webhooks are HMAC-verified over the raw body and de-duplicated in the same transaction as their effect. One function, `PaymentService.apply`, decides what every payment means. A second payment is refunded; a wrong amount goes to review; a late "failed" never undoes a capture ([ADR 0002](docs/adr/0002-charge-exactly-once.md)) | `PaymentFlowIT` (15), `RazorpayGatewayTest` (9), `StripeGatewayTest` (7) |
 | **Late, lost and out-of-order payments** | A payment after the hold ended gets its units back if they're still there, and is refunded if not. The reconciler asks the gateway about orders whose webhook never came | `PaymentFlowIT.aLatePayment…`, `aLostWebhookIsFoundByTheReconciler`, `demo.sh` |
-| **Unpaid holds go back on sale** | Holds expire after the drop's TTL (the reaper, leader-elected). A database safety net releases holds that Redis forgot to expire | `ReaperAndRebuildIT`, `demo.sh` |
+| **Unpaid holds go back on sale** | Holds expire after the drop's TTL (the reaper, leader-elected). A database safety net releases holds that Redis forgot to expire | `ReaperAndRebuildIT`; a late payment and the reaper racing for the same hold never both win (`InventoryConcurrencyIT`); `demo.sh` |
 | **Survives losing Redis** | Stock, holds and limits are rebuilt from the Postgres order log. Payments that arrive during a rebuild are retried, not refunded | `ReaperAndRebuildIT.whenRedisLosesADropItIsRebuiltFromTheOrderLogAndLimitsStillHold` |
 | **Fulfilment happens once, per order, in order** | Transactional outbox → SQS FIFO (group = order, dedup = event id) → worker: a gapless invoice number per financial year (April–March), an email, a warehouse shipment, and refunds with idempotency keys | `FulfilmentIT` (5), `demo.sh` |
 | **Ready before the crowd arrives** | `/internal/scaling` tells KEDA how many checkout pods the next drop needs from 15 minutes before it opens. Workers scale from 0 to 10 on queue depth | `AdminAndScalingIT.checkoutPodsArePreScaledBeforeADropAndOnlyThen` |
@@ -31,7 +31,7 @@ Each row is code in this repo plus tests that run on every push.
 | **Accounts** | bcrypt; unknown emails take the same time as wrong passwords; an email is locked out after repeated failures; the token never reaches page scripts | `AuthIT` (7), `storefront-smoke.sh` |
 | **Bots stop at the edge** | AWS WAF on CloudFront: Bot Control, a per-IP limit on joining the line, and a flood guard (webhooks exempt). The ALB only accepts CloudFront | `terraform validate` in CI (not applied; see the status note) |
 
-CI runs **99 tests** against real Postgres, Redis and LocalStack (SQS) containers, with WireMock standing in for
+CI runs **121 tests** against real Postgres, Redis and LocalStack (SQS) containers, with WireMock standing in for
 Razorpay, Stripe and the warehouse. It then boots the whole stack with Docker Compose and runs:
 [`scripts/demo.sh`](scripts/demo.sh) (every edge case above, step by step),
 [`scripts/storefront-smoke.sh`](scripts/storefront-smoke.sh) (the storefront end to end) and the k6 load test below.
@@ -93,6 +93,35 @@ flowchart LR
 5. The relay publishes it to SQS FIFO. The worker issues the invoice, emails the shopper and books the shipment,
    each exactly once, and the order is `FULFILLED`. If nobody pays, the reaper returns the units when the hold
    expires.
+
+## Design decisions and trade-offs
+
+The full reasoning is in the ADRs ([0001](docs/adr/0001-stock-in-redis-during-a-drop.md),
+[0002](docs/adr/0002-charge-exactly-once.md), [0003](docs/adr/0003-waiting-room-and-recovery.md)); the hard
+"what if" questions are answered in [docs/INTERVIEW-NOTES.md](docs/INTERVIEW-NOTES.md).
+
+| Decision | Why | What it costs |
+|---|---|---|
+| Stock lives in Redis during a drop and changes only in Lua scripts | One script = one atomic step: the stock check, the limit checks and the decrement can't interleave. Postgres row locks would serialise every buyer on a few rows | Redis becomes the source of truth for the window, so it must not evict (`noeviction`) and must be rebuildable (from the order log) |
+| Postgres is the order log; Redis can be rebuilt from it | Durable record of every hold that became an order; audits and recovery read it | Holds that never reached Postgres (crash between reserve and insert) are dropped on rebuild, which only returns units |
+| The hold id is derived from (customer, `Idempotency-Key`) | A retried checkout, even after a crash, finds the same hold (`DUPLICATE`) instead of taking more units; the order insert is `on conflict (reservation_id) do nothing` | A client that sends a new key for the same click gets a second hold (bounded by the per-customer limit) |
+| Idempotency rows in Postgres, not Redis | The stored response must survive a Redis failover; the unique key gives the "first request owns it" race for free | One extra write per checkout |
+| One function (`PaymentService.apply`) decides what every payment means, under the order row lock | Webhook, checkout callback and reconciler can arrive in any order; one decision point keeps the outcomes consistent | Payment events for one order are serialised (fine: there are few per order) |
+| A late payment is rescued if units remain, refunded otherwise | Never oversell to honour a late payment | A refund costs the shop a gateway fee; an oversell would cost a customer |
+| Waiting room with a single admitting leader (advisory lock) and signed entry tokens | Checkout never sees more traffic than it was sized for; calling the API directly doesn't skip the line | Shoppers wait (queue p95 ~30 s in the CI rehearsal) |
+| Transactional outbox → SQS FIFO | The `ORDER_PAID` event commits with the payment, so it can't be lost or sent for a rolled-back payment; FIFO groups by order | At-least-once delivery: the worker's steps are idempotent (invoice, email, shipment, refund keys) |
+
+### Failure modes
+
+| What fails | What the shopper sees | What keeps the data right |
+|---|---|---|
+| Redis unreachable | Checkout `503 inventory_unavailable` + `Retry-After` | Stock is never guessed from elsewhere |
+| Redis loses data (failover) | `503` while the drop rebuilds | `InventoryRebuilder` restores stock, holds and limits from Postgres; payments during the rebuild are retried, not refunded |
+| Order write fails after the units were taken | `503 order_unavailable` | The hold is released at once (or expires if that fails too) (`CheckoutServiceTest`) |
+| Pod dies mid-checkout | A retry with the same key gets `409` until the 60 s takeover, then completes | Same hold id, same order row |
+| Webhook lost | Order stays `PENDING_PAYMENT` briefly | The reconciler asks the gateway |
+| Webhook delivered twice or out of order | Nothing changes | Event id de-duplicated in the same transaction; a late "failed" never undoes a capture |
+| Shopper pays after the hold expired | Order is paid if units remain, otherwise refunded | `confirm.lua` / reaper race has exactly one winner (`InventoryConcurrencyIT`) |
 
 ## Run it locally
 
@@ -165,7 +194,7 @@ Then, once per cluster:
 6. On each release, sync the storefront's `.next/static` to `_next/static/` and `public/images` to `images/` in the
    assets bucket (`terraform output assets_bucket`), then set the new image tags in the overlay.
 
-> **Status:** the application, its 99 tests, the full local stack, the edge-case walkthrough, the storefront
+> **Status:** the application, its 121 tests, the full local stack, the edge-case walkthrough, the storefront
 > checks and the load-test audit all run in CI on every push. The AWS infrastructure is written and validated
 > (`terraform validate`, kubeconform) but has not been applied to a live AWS account, so there is no public
 > deployment. Payments were tested against the gateways' documented APIs, mocked with WireMock, and the simulator,
@@ -189,6 +218,7 @@ k8s/  argocd/                Kustomize base + prod overlay (KEDA pre-scaling, wo
 infra/terraform/             AWS infrastructure;  infra/scripts/ database bootstrap
 loadtest/  scripts/          k6 drop rehearsal; demo.sh, storefront-smoke.sh, loadtest.sh
 docs/adr/                    why stock lives in Redis, how charging exactly once works, the line and recovery
+docs/INTERVIEW-NOTES.md      the hard "why / what if" questions, answered from the code and its tests
 ```
 
 ---
