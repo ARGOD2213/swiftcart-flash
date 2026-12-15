@@ -44,6 +44,7 @@ jobs:
           path: |
             api/target/surefire-reports/
             api/target/failsafe-reports/
+            api/target/site/jacoco-merged/
           if-no-files-found: ignore
 
   web:
