@@ -21,6 +21,8 @@
     <java.version>21</java.version>
     <aws.sdk.version>2.29.0</aws.sdk.version>
     <wiremock.version>3.9.1</wiremock.version>
+    <!-- 1.21.4+ negotiates the Docker API version; 1.20.x is refused by Docker Engine 29 (minimum API 1.40+). -->
+    <testcontainers.version>1.21.4</testcontainers.version>
   </properties>
 
   <dependencyManagement>
