@@ -127,6 +127,9 @@ waiting room keeps checkout well below that; different drops land on different s
 - The JWT stays in an httpOnly cookie; page scripts never see it.
 - Checkout needs a signed entry token for that customer and drop, so the line can't be skipped by calling the API
   (`WaitingRoomIT.checkoutRefusesShoppersWhoSkippedTheLine`).
+- Access and entry tokens are both HS256 JWTs, so the risk is one passing for the other. They are signed with
+  different secrets (startup refuses equal or short ones) and carry a `typ` claim each decoder checks
+  (`TokenSecurityTest`: neither passes for the other; expired, tampered and foreign-key tokens are rejected).
 - The server prices every order from the SKU; the request has no price field
   (`CheckoutIT.theServerPricesTheOrderWhateverTheClientSends`).
 - Webhooks are HMAC-verified; forged ones are rejected (`PaymentFlowIT.forgedWebhooksAreRejected`).
